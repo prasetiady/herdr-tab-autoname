@@ -120,3 +120,17 @@ On 2026-12-03 the Python script was rewritten in Rust (`src/main.rs`), with the 
 - With a fake `herdr` that failed for the first 10 seconds, the program logged one line, checked again at second 30, and then ran a pass every 2 seconds.
 - The service's resident memory dropped from 17.8 MB to 2.8 MB.
 - CPU dropped from 0.188% to 0.160% of one core (0.96 seconds in 10 minutes). Most of each pass is the `herdr api snapshot` child process, which the rewrite does not change.
+
+## Event-driven version
+
+Later on 2026-12-03 the polling loop was replaced, to use as little battery as possible. The program now talks to the herdr socket directly and no longer starts the `herdr` CLI.
+
+- It subscribes to `pane.updated`, `pane.agent_detected`, `pane.closed`, `tab.created`, `tab.closed`, `tab.moved`, and `tab.renamed`. A `pane.updated` event counts only when the pane's title changed. After an event it waits 250 ms for more, then runs one pass with `session.snapshot` and `tab.rename`.
+- A prototype showed that each terminal title change fires one `pane.updated` event that carries the new title, and that a working Claude Code pane sent no events in 10 seconds.
+- `tab.move` showed that the snapshot keeps display order after a move. This settles the last unproven item above.
+- Live, a handed-back tab got its name after 370 ms, a new agent tab 320 ms after its title changed, and a manual name stayed.
+- With a fake server, the program reconnected 2 seconds after the connection dropped, logged one line while the server was down, and reconnected on the next 30-second retry.
+- In one minute with no changes, the service had 0 context switches and used 0 ms of CPU. The polling version ran 30 passes a minute, each with one process start.
+- The unit now sets `Nice=19`, `CPUSchedulingPolicy=idle`, and `IOSchedulingClass=idle`.
+- The program depends on herdr's socket protocol (version 22). If a herdr update changes it, the program logs the error, for example `events.subscribe: invalid_request`, and retries every 30 seconds.
+

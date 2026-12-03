@@ -9,8 +9,8 @@ Names tabs in the [herdr](https://herdr.dev) terminal user interface after the c
 
 ## Requirements
 
-- Linux with systemd, herdr 0.9.5 or later, and a Rust toolchain with `cargo`.
-- `herdr` on the `PATH` of the systemd user manager. To check, run `systemctl --user show-environment`.
+- Linux with systemd, herdr 0.9.5 or later (socket protocol 22), and a Rust toolchain with `cargo`.
+- The herdr server socket at `~/.config/herdr/herdr.sock`. To use another socket, set `HERDR_SOCKET_PATH` in the unit file.
 
 ## Install
 
@@ -46,4 +46,4 @@ Tabs keep the names that the program set.
 
 ## How it works
 
-Every 2 seconds, the program reads `herdr api snapshot` and names each agent tab after the title of its focused agent pane. While `herdr` is not running, it checks every 30 seconds instead. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set. For the design, see [the implementation plan](docs/plan.md).
+The program keeps one connection to the herdr socket and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set. For the design, see [the implementation plan](docs/plan.md).

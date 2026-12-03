@@ -6,6 +6,10 @@ Documentation=https://github.com/prasetiady/herdr-tab-autoname
 ExecStart=%h/.local/bin/herdr-tab-autoname
 Restart=on-failure
 RestartSec=5
+# Run only when nothing else needs the CPU or the disk.
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
 
 [Install]
 WantedBy=default.target

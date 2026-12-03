@@ -2,25 +2,42 @@
 //!
 //! herdr-app shows an agent's terminal title (for example the Claude Code chat
 //! summary) on a tab that nobody named. The herdr TUI shows only the tab's
-//! position. This program polls `herdr api snapshot` and renames such tabs with
-//! `herdr tab rename`. A name that a person gave a tab is never changed: a tab
-//! is renamed only while its label is its position, or is the label this
-//! program set last time (kept in a state file).
+//! position. This program keeps one connection to the herdr server socket and
+//! sleeps until herdr reports a change: a terminal title, or a tab that is
+//! created, closed, moved, or renamed. Then it reads a snapshot and renames
+//! tabs. A name that a person gave a tab is never changed: a tab is renamed
+//! only while its label is its position, or is the label this program set
+//! last time (kept in a state file).
 
-use serde_json::{Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::process::ExitCode;
+use std::time::Duration;
 use std::{env, fs, thread};
 
 const MAX_LEN: usize = 24;
-/// Time between passes while the herdr server answers.
-const INTERVAL: Duration = Duration::from_secs(2);
-/// Time between passes while passes fail, for example when no server runs.
-const FAILING_INTERVAL: Duration = Duration::from_secs(30);
+/// How long to wait for more events after one, so that a burst gives one pass.
+const SETTLE: Duration = Duration::from_millis(250);
+/// Time between connection attempts while no herdr server answers.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Wait before the first reconnect after the server closes the connection.
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(2);
+
+/// herdr events that can change which tabs need a new name. A `pane_updated`
+/// event counts only when the pane's title changed.
+const SUBSCRIPTIONS: &[&str] = &[
+    "pane.updated",
+    "pane.agent_detected",
+    "pane.closed",
+    "tab.created",
+    "tab.closed",
+    "tab.moved",
+    "tab.renamed",
+];
 
 /// Prefixes that an agent puts before the useful part of its title.
 const TITLE_PREFIXES: &[&str] = &["OC |"];
@@ -163,58 +180,46 @@ fn plan_renames(tabs: &[Tab], state: &State) -> (Vec<Rename>, State) {
     (renames, new_state)
 }
 
-/// Run a herdr CLI command and return its `result` object.
-fn herdr(args: &[&str]) -> Result<Value, String> {
-    let what = format!("herdr {} {}", args[0], args[1]);
-    let mut child = Command::new("herdr")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{what}: {e}"))?;
-    // Read stdout on a thread so that a large snapshot cannot fill the pipe and block the child.
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let reader = thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let deadline = Instant::now() + TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("{what}: {e}"))? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{what}: timed out after {} s", TIMEOUT.as_secs()));
-        }
-        thread::sleep(Duration::from_millis(1));
+fn socket_path() -> PathBuf {
+    match env::var_os("HERDR_SOCKET_PATH") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".config/herdr/herdr.sock"),
+    }
+}
+
+fn connect() -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket_path())?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    Ok(stream)
+}
+
+fn send(stream: &mut UnixStream, method: &str, params: Value) -> io::Result<()> {
+    let request = json!({"id": "herdr-tab-autoname", "method": method, "params": params});
+    stream.write_all(format!("{request}\n").as_bytes())
+}
+
+/// Turn one reply line into its `result` object, or an error message.
+fn parse_reply(method: &str, line: &str) -> Result<Value, String> {
+    let reply: Value = serde_json::from_str(line).map_err(|e| format!("{method}: bad reply: {e}"))?;
+    if let Some(result) = reply.get("result") {
+        return Ok(result.clone());
+    }
+    let detail = match reply.get("error") {
+        Some(Value::Object(e)) => e.get("code").and_then(Value::as_str).unwrap_or("error").to_string(),
+        Some(other) => other.to_string(),
+        None => "reply has no result".to_string(),
     };
-    let out = reader.join().unwrap_or_default();
-    let mut err = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut err); // error replies are short
-    }
-    // Replies are JSON on stdout; errors are JSON on stderr.
-    let reply = [&out, &err]
-        .iter()
-        .find_map(|s| serde_json::from_str::<Value>(s).ok().filter(Value::is_object))
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    match reply.get("result") {
-        Some(result) if status.success() => Ok(result.clone()),
-        _ => {
-            let detail = match reply.get("error") {
-                Some(Value::Object(e)) => e.get("code").and_then(Value::as_str).map(str::to_string),
-                Some(Value::String(e)) => Some(e.clone()),
-                _ => None,
-            }
-            .or_else(|| Some(if err.trim().is_empty() { out.trim() } else { err.trim() }.to_string()).filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| format!("exit {status}"));
-            Err(format!("{what}: {detail}"))
-        }
-    }
+    Err(format!("{method}: {detail}"))
+}
+
+/// Send one request to the herdr server and return its `result` object.
+fn request(method: &str, params: Value) -> Result<Value, String> {
+    let mut stream = connect().map_err(|e| format!("{method}: {e}"))?;
+    send(&mut stream, method, params).map_err(|e| format!("{method}: {e}"))?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).map_err(|e| format!("{method}: {e}"))?;
+    parse_reply(method, &line)
 }
 
 fn state_path() -> PathBuf {
@@ -241,7 +246,7 @@ fn save_state(state: &State) -> std::io::Result<()> {
 
 /// Run one pass and return the planned or applied renames.
 fn run_pass(dry_run: bool, log: &dyn Fn(&str)) -> Result<Vec<Rename>, PassError> {
-    let result = herdr(&["api", "snapshot"]).map_err(PassError::Herdr)?;
+    let result = request("session.snapshot", json!({})).map_err(PassError::Herdr)?;
     let snapshot = result
         .get("snapshot")
         .ok_or_else(|| PassError::Other("snapshot reply has no snapshot".into()))?;
@@ -253,7 +258,7 @@ fn run_pass(dry_run: bool, log: &dyn Fn(&str)) -> Result<Vec<Rename>, PassError>
             log(&format!("{}: {} -> {}", r.tab_id, r.old, r.new));
             continue;
         }
-        match herdr(&["tab", "rename", &r.tab_id, &r.new]) {
+        match request("tab.rename", json!({"tab_id": r.tab_id, "label": r.new})) {
             Ok(_) => log(&format!("{}: {} -> {}", r.tab_id, r.old, r.new)),
             Err(e) => {
                 log(&format!("{}: rename failed: {e}", r.tab_id));
@@ -270,30 +275,124 @@ fn run_pass(dry_run: bool, log: &dyn Fn(&str)) -> Result<Vec<Rename>, PassError>
     Ok(renames)
 }
 
-/// Run passes until stopped. Log a failure once, when passes start failing.
-fn run_loop() -> ! {
-    let log = |text: &str| println!("{text}");
-    let mut failing: Option<bool> = None;
-    loop {
-        match run_pass(false, &log) {
-            Ok(_) => {
-                if failing != Some(false) {
-                    log("connected to the herdr server");
-                }
-                failing = Some(false);
+/// Decide whether one event line can change a tab name. `titles` holds the
+/// last title seen for each pane, so that a `pane_updated` event without a
+/// title change (a scroll or a folder change) does not cause a pass.
+fn is_relevant(line: &str, titles: &mut HashMap<String, String>) -> bool {
+    let Ok(message) = serde_json::from_str::<Value>(line) else { return false };
+    let Some(event) = message.get("event").and_then(Value::as_str) else { return false };
+    let data = message.get("data").unwrap_or(&Value::Null);
+    match event.replace('.', "_").as_str() {
+        "pane_updated" => {
+            let pane = data.get("pane").unwrap_or(&Value::Null);
+            let (Some(pane_id), Some(title)) = (str_field(pane, "pane_id"), str_field(pane, "terminal_title_stripped")) else {
+                return false;
+            };
+            titles.insert(pane_id.to_string(), title.to_string()).as_deref() != Some(title)
+        }
+        "pane_closed" => {
+            if let Some(pane_id) = str_field(data, "pane_id") {
+                titles.remove(pane_id);
             }
-            Err(error) => {
-                if failing != Some(true) {
-                    let retry = FAILING_INTERVAL.as_secs();
-                    match error {
-                        PassError::Herdr(e) => log(&format!("waiting for the herdr server: {e} (retrying every {retry} s)")),
-                        PassError::Other(e) => log(&format!("pass failed: {e} (retrying every {retry} s)")),
-                    }
+            true
+        }
+        "pane_agent_detected" | "tab_created" | "tab_closed" | "tab_moved" | "tab_renamed" => true,
+        _ => false,
+    }
+}
+
+/// Open the event subscription. Returns the stream, ready to read events.
+fn subscribe() -> Result<BufReader<UnixStream>, String> {
+    let mut stream = connect().map_err(|e| e.to_string())?;
+    let subscriptions: Vec<Value> = SUBSCRIPTIONS.iter().map(|t| json!({"type": t})).collect();
+    send(&mut stream, "events.subscribe", json!({"subscriptions": subscriptions})).map_err(|e| e.to_string())?;
+    let mut events = BufReader::new(stream);
+    let mut line = String::new();
+    events.read_line(&mut line).map_err(|e| e.to_string())?;
+    parse_reply("events.subscribe", &line)?;
+    Ok(events)
+}
+
+/// Read one line. Returns Ok(true) for a full line, Ok(false) on a timeout
+/// (a partial line stays in `line`), and Err when the connection ends.
+fn read_event(events: &mut BufReader<UnixStream>, line: &mut String, timeout: Option<Duration>) -> io::Result<bool> {
+    events.get_ref().set_read_timeout(timeout)?;
+    match events.read_line(line) {
+        Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the herdr server closed the connection")),
+        Ok(_) if line.ends_with('\n') => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Run a pass and log its failure once, until a pass works again.
+fn pass_and_log(log: &dyn Fn(&str), pass_failing: &mut bool) {
+    match run_pass(false, log) {
+        Ok(_) => *pass_failing = false,
+        Err(PassError::Herdr(e) | PassError::Other(e)) => {
+            if !*pass_failing {
+                log(&format!("pass failed: {e}"));
+            }
+            *pass_failing = true;
+        }
+    }
+}
+
+/// Watch one connection until it ends. Each burst of relevant events gives one pass.
+fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str)) -> io::Error {
+    let mut titles = HashMap::new();
+    let mut pass_failing = false;
+    let mut line = String::new();
+    pass_and_log(log, &mut pass_failing);
+    loop {
+        // Sleep until herdr sends an event. No timeout, so no wakeups while nothing changes.
+        match read_event(&mut events, &mut line, None) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => return e,
+        }
+        let relevant = is_relevant(&line, &mut titles);
+        line.clear();
+        if !relevant {
+            continue;
+        }
+        // Take in the rest of the burst, then run one pass.
+        loop {
+            match read_event(&mut events, &mut line, Some(SETTLE)) {
+                Ok(true) => {
+                    is_relevant(&line, &mut titles);
+                    line.clear();
                 }
-                failing = Some(true);
+                Ok(false) => break,
+                Err(e) => return e,
             }
         }
-        thread::sleep(if failing == Some(true) { FAILING_INTERVAL } else { INTERVAL });
+        pass_and_log(log, &mut pass_failing);
+    }
+}
+
+/// Run until stopped: connect, watch, and reconnect when the server goes away.
+fn run_loop() -> ! {
+    let log = |text: &str| println!("{text}");
+    let mut waiting = false;
+    loop {
+        match subscribe() {
+            Ok(events) => {
+                waiting = false;
+                log("connected to the herdr server");
+                let error = watch(events, &log);
+                log(&format!("disconnected: {error}"));
+                thread::sleep(RECONNECT_DELAY);
+            }
+            Err(e) => {
+                if !waiting {
+                    log(&format!("waiting for the herdr server: {e} (retrying every {} s)", RETRY_INTERVAL.as_secs()));
+                }
+                waiting = true;
+                thread::sleep(RETRY_INTERVAL);
+            }
+        }
     }
 }
 
@@ -301,7 +400,7 @@ const USAGE: &str = "usage: herdr-tab-autoname [--once [--dry-run]]
 
 Name herdr TUI tabs after the coding agent's live terminal title.
 
-With no options, run a pass every 2 seconds (every 30 seconds while passes fail).
+With no options, run until stopped and rename tabs when herdr reports a change.
   --once      run one pass and exit
   --dry-run   with --once, print the renames and change nothing";
 
@@ -345,8 +444,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
+    
     #[test]
     fn labels_from_titles() {
         let full = "A".repeat(MAX_LEN);
@@ -440,5 +538,29 @@ mod tests {
         let (renames, _) = plan_renames(&tabs[1..2], &State::new());
         assert_eq!(renames[0].new, "Pane four", "an unnamed tab whose number differs from its position is renamed");
         assert!(tabs_from_snapshot(&json!({"tabs": [{"tab_id": "x"}]})).is_err(), "a malformed tab is an error");
+    }
+    #[test]
+    fn filters_events() {
+        let mut titles = HashMap::new();
+        let pane = |title: &str| json!({"event": "pane_updated", "data": {"pane": {"pane_id": "w1:p1", "terminal_title_stripped": title}}}).to_string();
+        assert!(is_relevant(&pane("Fix login"), &mut titles), "a new pane title counts");
+        assert!(!is_relevant(&pane("Fix login"), &mut titles), "the same title again does not count");
+        assert!(is_relevant(&pane("Fix logout"), &mut titles), "a changed title counts");
+        for event in ["tab_created", "tab_closed", "tab_moved", "tab_renamed", "pane_agent_detected", "tab.moved"] {
+            assert!(is_relevant(&json!({"event": event, "data": {}}).to_string(), &mut titles), "{event} counts");
+        }
+        assert!(is_relevant(&json!({"event": "pane_closed", "data": {"pane_id": "w1:p1"}}).to_string(), &mut titles));
+        assert!(titles.is_empty(), "a closed pane is forgotten");
+        assert!(!is_relevant(&json!({"event": "pane_focused", "data": {}}).to_string(), &mut titles), "focus does not count");
+        assert!(!is_relevant("not json", &mut titles), "a bad line does not count");
+        assert!(!is_relevant(&json!({"id": "x", "result": {}}).to_string(), &mut titles), "a reply is not an event");
+    }
+
+    #[test]
+    fn parses_replies() {
+        assert_eq!(parse_reply("m", r#"{"id":"x","result":{"type":"ok"}}"#), Ok(json!({"type": "ok"})));
+        assert_eq!(parse_reply("m", r#"{"id":"x","error":{"code":"server_not_running","message":"no"}}"#), Err("m: server_not_running".into()));
+        assert!(parse_reply("m", "").is_err(), "an empty reply is an error");
+        assert!(parse_reply("m", r#"{"id":"x"}"#).is_err(), "a reply without a result is an error");
     }
 }
