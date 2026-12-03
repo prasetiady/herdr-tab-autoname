@@ -74,24 +74,226 @@ SELF_TESTS = [
 ]
 
 
+SELF_TESTS_PLAN = [
+    # (name, tab, state, expected rename or None, expected state entry)
+    ("unnamed tab gets the title",
+     dict(tab_id="w1:t1", number=1, label="1", agent="claude", title="Fix login"), {},
+     ("w1:t1", "1", "Fix login"), "Fix login"),
+    ("label the script set follows the title",
+     dict(tab_id="w1:t1", number=1, label="Old title", agent="claude", title="New title"), {"w1:t1": "Old title"},
+     ("w1:t1", "Old title", "New title"), "New title"),
+    ("tab a person named is not changed",
+     dict(tab_id="w1:t1", number=1, label="api", agent="claude", title="Fix login"), {},
+     None, None),
+    ("tab a person renamed after the script is not changed, and the script lets go of it",
+     dict(tab_id="w1:t1", number=1, label="api", agent="claude", title="Fix login"), {"w1:t1": "Old title"},
+     None, None),
+    ("tab with no agent keeps its number",
+     dict(tab_id="w1:t1", number=1, label="1", agent=None, title=None), {},
+     None, None),
+    ("agent exited: the last title stays",
+     dict(tab_id="w1:t1", number=1, label="Old title", agent=None, title=None), {"w1:t1": "Old title"},
+     None, "Old title"),
+    ("title that gives no label changes nothing",
+     dict(tab_id="w1:t1", number=1, label="1", agent="claude", title="~/src/api"), {},
+     None, None),
+    ("same label again is not a rename",
+     dict(tab_id="w1:t1", number=1, label="Fix login", agent="claude", title="Fix login"), {"w1:t1": "Fix login"},
+     None, "Fix login"),
+]
+
+
 def self_test():
     failed = 0
+    total = 0
+
+    def report(ok, text):
+        nonlocal failed, total
+        total += 1
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {text}")
+
     for title, agent, expected in SELF_TESTS:
         got = label_from_title(title, agent)
-        ok = got == expected
-        failed += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} label_from_title({title!r}, {agent!r}) = {got!r}"
-              + ("" if ok else f", expected {expected!r}"))
-    print(f"{len(SELF_TESTS) - failed}/{len(SELF_TESTS)} passed")
+        report(got == expected, f"label_from_title({title!r}, {agent!r}) = {got!r}"
+               + ("" if got == expected else f", expected {expected!r}"))
+
+    for name, tab, state, want_rename, want_entry in SELF_TESTS_PLAN:
+        renames, new_state = plan_renames([tab], state)
+        got_rename = renames[0] if renames else None
+        got_entry = new_state.get(tab["tab_id"])
+        ok = got_rename == want_rename and got_entry == want_entry
+        report(ok, f"plan: {name}" + ("" if ok else
+               f" (rename {got_rename!r}, state {got_entry!r}; expected {want_rename!r}, {want_entry!r})"))
+
+    renames, new_state = plan_renames([], {"w9:t9": "Gone"})
+    report(new_state == {}, "plan: state entries for closed tabs are removed")
+
+    snapshot = {
+        "tabs": [
+            {"tab_id": "w1:t1", "number": 1, "label": "1"},
+            {"tab_id": "w1:t2", "number": 2, "label": "2"},
+        ],
+        "layouts": [
+            {"tab_id": "w1:t1", "focused_pane_id": "w1:p3"},
+            {"tab_id": "w1:t2", "focused_pane_id": "w1:p9"},
+        ],
+        "agents": [
+            {"tab_id": "w1:t1", "pane_id": "w1:p2", "agent": "claude", "terminal_title_stripped": "Lower pane"},
+            {"tab_id": "w1:t1", "pane_id": "w1:p3", "agent": "opencode", "terminal_title_stripped": "OC | Focused"},
+            {"tab_id": "w1:t2", "pane_id": "w1:p10", "agent": "claude", "terminal_title_stripped": "Pane ten"},
+            {"tab_id": "w1:t2", "pane_id": "w1:p4", "agent": "claude", "terminal_title_stripped": "Pane four"},
+        ],
+    }
+    tabs = {t["tab_id"]: t for t in tabs_from_snapshot(snapshot)}
+    report(tabs["w1:t1"]["title"] == "OC | Focused", "snapshot: the focused agent pane wins in a split tab")
+    report(tabs["w1:t2"]["title"] == "Pane four", "snapshot: else the agent pane with the lowest number wins")
+
+    print(f"{total - failed}/{total} passed")
     return 1 if failed else 0
+
+
+class HerdrError(Exception):
+    pass
+
+
+def herdr(*args):
+    """Run a herdr CLI command and return its `result` object."""
+    try:
+        proc = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HerdrError(f"herdr {args[0]} {args[1]}: {exc}") from exc
+    try:
+        reply = json.loads(proc.stdout)
+    except ValueError:
+        reply = {}
+    if proc.returncode != 0 or "result" not in reply:
+        error = reply.get("error") or {}
+        detail = error.get("code") or (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        raise HerdrError(f"herdr {args[0]} {args[1]}: {detail}")
+    return reply["result"]
+
+
+def pane_number(pane_id):
+    match = re.search(r":p(\d+)$", pane_id or "")
+    return int(match.group(1)) if match else sys.maxsize
+
+
+def tabs_from_snapshot(snapshot):
+    """Flatten a snapshot into one dict per tab, with the agent title that names it."""
+    focused = {l["tab_id"]: l.get("focused_pane_id") for l in snapshot.get("layouts", [])}
+    agents_by_tab = {}
+    for agent in snapshot.get("agents", []):
+        agents_by_tab.setdefault(agent["tab_id"], []).append(agent)
+    tabs = []
+    for tab in snapshot.get("tabs", []):
+        agents = agents_by_tab.get(tab["tab_id"], [])
+        lead = next((a for a in agents if a.get("pane_id") == focused.get(tab["tab_id"])), None)
+        if lead is None and agents:
+            lead = min(agents, key=lambda a: pane_number(a.get("pane_id")))
+        tabs.append({
+            "tab_id": tab["tab_id"],
+            "number": tab["number"],
+            "label": tab["label"],
+            "agent": lead.get("agent") if lead else None,
+            "title": lead.get("terminal_title_stripped") if lead else None,
+        })
+    return tabs
+
+
+def plan_renames(tabs, state):
+    """Decide the renames for one pass.
+
+    Returns (renames, new_state). Each rename is (tab_id, old_label, new_label).
+    new_state maps each tab the script owns to the label it set, assuming every
+    rename succeeds.
+    """
+    live = {t["tab_id"] for t in tabs}
+    new_state = {tab_id: label for tab_id, label in state.items() if tab_id in live}
+    renames = []
+    for tab in tabs:
+        tab_id, current = tab["tab_id"], tab["label"]
+        owned = current == str(tab["number"]) or current == state.get(tab_id)
+        if not owned:
+            new_state.pop(tab_id, None)  # a person named it; never touch it again
+            continue
+        if tab["agent"] is None:
+            continue
+        label = label_from_title(tab["title"], tab["agent"])
+        if label is None:
+            continue
+        if label != current:
+            renames.append((tab_id, current, label))
+        new_state[tab_id] = label
+    return renames, new_state
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(state, dict):
+        return {}
+    return {k: v for k, v in state.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def save_state(state):
+    directory = os.path.dirname(STATE_PATH)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".state-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+        os.replace(tmp, STATE_PATH)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def run_pass(dry_run=False, log=print):
+    """Run one reconcile pass. Raises HerdrError when the snapshot cannot be read."""
+    snapshot = herdr("api", "snapshot")["snapshot"]
+    state = load_state()
+    renames, new_state = plan_renames(tabs_from_snapshot(snapshot), state)
+    for tab_id, old, new in renames:
+        if dry_run:
+            log(f"{tab_id}: {old} -> {new}")
+            continue
+        try:
+            herdr("tab", "rename", tab_id, new)
+            log(f"{tab_id}: {old} -> {new}")
+        except HerdrError as exc:
+            log(f"{tab_id}: rename failed: {exc}")
+            if tab_id in state:
+                new_state[tab_id] = state[tab_id]
+            else:
+                new_state.pop(tab_id, None)
+    if not dry_run and new_state != state:
+        save_state(new_state)
+    return renames
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--self-test", action="store_true", help="run the built-in checks and exit")
+    parser.add_argument("--once", action="store_true", help="run one pass and exit")
+    parser.add_argument("--dry-run", action="store_true", help="with --once, print the renames and change nothing")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
+    if args.dry_run and not args.once:
+        parser.error("--dry-run needs --once")
+    if args.once:
+        try:
+            renames = run_pass(dry_run=args.dry_run)
+        except HerdrError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        if not renames:
+            print("no renames")
+        return 0
     parser.error("no mode given")
 
 
