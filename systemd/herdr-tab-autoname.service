@@ -1,0 +1,11 @@
+[Unit]
+Description=Name herdr TUI tabs after the coding agent's terminal title
+Documentation=https://github.com/prasetiady/herdr-tab-autoname
+
+[Service]
+ExecStart=%h/.local/bin/herdr-tab-autoname
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

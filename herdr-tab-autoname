@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-MAX_LEN = 32
+MAX_LEN = 20
 INTERVAL_SECONDS = 2
 TIMEOUT_SECONDS = 2
 
@@ -68,37 +68,38 @@ SELF_TESTS = [
     ("claude", "claude", None),
     ("Claude Code", "claude", None),
     ("OpenCode", "opencode", None),
-    ("--dry-run of the deploy", "claude", "dry-run of the deploy"),
-    ("A" * 32, "claude", "A" * 32),
-    ("A" * 33, "claude", "A" * 31 + "…"),
+    ("--dry-run deploy", "claude", "dry-run deploy"),
+    ("A" * 20, "claude", "A" * 20),
+    ("A" * 21, "claude", "A" * 19 + "…"),
+    ("Herdr TUI automatic session naming", "claude", "Herdr TUI automatic…"),
 ]
 
 
 SELF_TESTS_PLAN = [
     # (name, tab, state, expected rename or None, expected state entry)
     ("unnamed tab gets the title",
-     dict(tab_id="w1:t1", number=1, label="1", agent="claude", title="Fix login"), {},
+     dict(tab_id="w1:t1", position=1, label="1", agent="claude", title="Fix login"), {},
      ("w1:t1", "1", "Fix login"), "Fix login"),
     ("label the script set follows the title",
-     dict(tab_id="w1:t1", number=1, label="Old title", agent="claude", title="New title"), {"w1:t1": "Old title"},
+     dict(tab_id="w1:t1", position=1, label="Old title", agent="claude", title="New title"), {"w1:t1": "Old title"},
      ("w1:t1", "Old title", "New title"), "New title"),
     ("tab a person named is not changed",
-     dict(tab_id="w1:t1", number=1, label="api", agent="claude", title="Fix login"), {},
+     dict(tab_id="w1:t1", position=1, label="api", agent="claude", title="Fix login"), {},
      None, None),
     ("tab a person renamed after the script is not changed, and the script lets go of it",
-     dict(tab_id="w1:t1", number=1, label="api", agent="claude", title="Fix login"), {"w1:t1": "Old title"},
+     dict(tab_id="w1:t1", position=1, label="api", agent="claude", title="Fix login"), {"w1:t1": "Old title"},
      None, None),
     ("tab with no agent keeps its number",
-     dict(tab_id="w1:t1", number=1, label="1", agent=None, title=None), {},
+     dict(tab_id="w1:t1", position=1, label="1", agent=None, title=None), {},
      None, None),
     ("agent exited: the last title stays",
-     dict(tab_id="w1:t1", number=1, label="Old title", agent=None, title=None), {"w1:t1": "Old title"},
+     dict(tab_id="w1:t1", position=1, label="Old title", agent=None, title=None), {"w1:t1": "Old title"},
      None, "Old title"),
     ("title that gives no label changes nothing",
-     dict(tab_id="w1:t1", number=1, label="1", agent="claude", title="~/src/api"), {},
+     dict(tab_id="w1:t1", position=1, label="1", agent="claude", title="~/src/api"), {},
      None, None),
     ("same label again is not a rename",
-     dict(tab_id="w1:t1", number=1, label="Fix login", agent="claude", title="Fix login"), {"w1:t1": "Fix login"},
+     dict(tab_id="w1:t1", position=1, label="Fix login", agent="claude", title="Fix login"), {"w1:t1": "Fix login"},
      None, "Fix login"),
 ]
 
@@ -131,8 +132,9 @@ def self_test():
 
     snapshot = {
         "tabs": [
-            {"tab_id": "w1:t1", "number": 1, "label": "1"},
-            {"tab_id": "w1:t2", "number": 2, "label": "2"},
+            {"workspace_id": "w1", "tab_id": "w1:t1", "number": 1, "label": "1"},
+            {"workspace_id": "w1", "tab_id": "w1:t2", "number": 4, "label": "2"},
+            {"workspace_id": "w2", "tab_id": "w2:t7", "number": 7, "label": "1"},
         ],
         "layouts": [
             {"tab_id": "w1:t1", "focused_pane_id": "w1:p3"},
@@ -148,6 +150,10 @@ def self_test():
     tabs = {t["tab_id"]: t for t in tabs_from_snapshot(snapshot)}
     report(tabs["w1:t1"]["title"] == "OC | Focused", "snapshot: the focused agent pane wins in a split tab")
     report(tabs["w1:t2"]["title"] == "Pane four", "snapshot: else the agent pane with the lowest number wins")
+    report([t["position"] for t in tabs.values()] == [1, 2, 1],
+           "snapshot: position counts tabs within each workspace, not the number field")
+    renames, _ = plan_renames([dict(tabs["w1:t2"], label="2")], {})
+    report(renames == [("w1:t2", "2", "Pane four")], "plan: an unnamed tab whose number differs from its position is renamed")
 
     print(f"{total - failed}/{total} passed")
     return 1 if failed else 0
@@ -163,9 +169,14 @@ def herdr(*args):
         proc = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise HerdrError(f"herdr {args[0]} {args[1]}: {exc}") from exc
-    try:
-        reply = json.loads(proc.stdout)
-    except ValueError:
+    reply = {}
+    for stream in (proc.stdout, proc.stderr):  # errors come as JSON on stderr
+        try:
+            reply = json.loads(stream)
+            break
+        except ValueError:
+            pass
+    if not isinstance(reply, dict):
         reply = {}
     if proc.returncode != 0 or "result" not in reply:
         error = reply.get("error") or {}
@@ -186,14 +197,18 @@ def tabs_from_snapshot(snapshot):
     for agent in snapshot.get("agents", []):
         agents_by_tab.setdefault(agent["tab_id"], []).append(agent)
     tabs = []
+    positions = {}
     for tab in snapshot.get("tabs", []):
+        # An unnamed tab shows its 1-based position in its workspace, not its
+        # `number` field. The snapshot lists each workspace's tabs in order.
+        position = positions[tab["workspace_id"]] = positions.get(tab["workspace_id"], 0) + 1
         agents = agents_by_tab.get(tab["tab_id"], [])
         lead = next((a for a in agents if a.get("pane_id") == focused.get(tab["tab_id"])), None)
         if lead is None and agents:
             lead = min(agents, key=lambda a: pane_number(a.get("pane_id")))
         tabs.append({
             "tab_id": tab["tab_id"],
-            "number": tab["number"],
+            "position": position,
             "label": tab["label"],
             "agent": lead.get("agent") if lead else None,
             "title": lead.get("terminal_title_stripped") if lead else None,
@@ -213,7 +228,7 @@ def plan_renames(tabs, state):
     renames = []
     for tab in tabs:
         tab_id, current = tab["tab_id"], tab["label"]
-        owned = current == str(tab["number"]) or current == state.get(tab_id)
+        owned = current == str(tab["position"]) or current == state.get(tab_id)
         if not owned:
             new_state.pop(tab_id, None)  # a person named it; never touch it again
             continue
@@ -275,10 +290,27 @@ def run_pass(dry_run=False, log=print):
     return renames
 
 
+def loop():
+    """Run a pass every INTERVAL_SECONDS. Log a failure once, when passes start failing."""
+    log = lambda text: print(text, flush=True)
+    failing = None
+    while True:
+        try:
+            run_pass(log=log)
+            if failing is not False:
+                log("connected to the herdr server")
+            failing = False
+        except HerdrError as exc:
+            if failing is not True:
+                log(f"waiting for the herdr server: {exc}")
+            failing = True
+        time.sleep(INTERVAL_SECONDS)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--self-test", action="store_true", help="run the built-in checks and exit")
-    parser.add_argument("--once", action="store_true", help="run one pass and exit")
+    parser.add_argument("--once", action="store_true", help="run one pass and exit (default: run a pass every 2 seconds)")
     parser.add_argument("--dry-run", action="store_true", help="with --once, print the renames and change nothing")
     args = parser.parse_args()
     if args.self_test:
@@ -294,7 +326,10 @@ def main():
         if not renames:
             print("no renames")
         return 0
-    parser.error("no mode given")
+    try:
+        loop()
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == "__main__":

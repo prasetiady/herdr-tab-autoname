@@ -19,13 +19,14 @@ Nothing else changes. To remove the feature, stop and delete the unit, then dele
 These were checked against herdr 0.9.5 on Linux.
 
 1. One call, `herdr api snapshot`, returns all the data the script needs:
-   - `tabs[]` has `tab_id`, `number`, and `label`. An unnamed tab has `label` equal to its number as text, for example `"1"`.
+   - `tabs[]` has `workspace_id`, `tab_id`, `number`, and `label`, in display order within each workspace. An unnamed tab has `label` equal to its 1-based position in its workspace as text, for example `"2"`. This is not the `number` field: a tab with `number` 4 that is second in its workspace shows `"2"`. (Corrected during step 3. The first draft said `number`, and scenario D failed because of it.)
    - `agents[]` has `tab_id`, `pane_id`, `agent` (for example `claude` or `opencode`), and `terminal_title_stripped` (the title without the status glyph).
    - `layouts[]` has `tab_id` and `focused_pane_id`.
 2. `herdr api snapshot` takes about 3 ms (measured with `time`). A check every 2 seconds costs almost nothing.
 3. `herdr tab rename <TAB_ID> <LABEL>` sets the label at once.
 4. **`herdr tab rename <TAB_ID> ""` does not bring the number back.** The label becomes an empty string, and the tab shows no name. I tested this on a scratch tab and then closed it. The CLI has no command that clears a name. So the script must never rename a tab to an empty string.
 5. The API has a subscription stream, but it has no event for a title change. Polling is simpler and is fast enough (fact 2), so the script polls.
+5a. When no server is running, every `herdr` CLI command exits 1 at once with the error code `server_not_running` as JSON on stderr. The CLI does not start a server.
 6. The herdr server is not a systemd service. The TUI starts it (`/usr/bin/herdr server`). The script must keep running when the server is down, and continue when the server comes back.
 7. Agents set titles such as `OC | Fix login redirect` (OpenCode) and `Fix login redirect` (Claude Code). A tab that you named, for example `api`, must keep its name.
 
@@ -48,9 +49,9 @@ The steps run in order. They touch the same script, so they cannot run in parall
 - [ ] Change: turn an agent's `terminal_title_stripped` into a tab label, or into "no label". The rules copy herdr-app's `label()` in `~/.config/herdr-app/mods/tabs/main.js`:
   - Remove a known agent prefix. The first entry is `OC | ` for OpenCode. The prefixes live in one table at the top of the script.
   - Return "no label" when the result is empty, starts with `~` or `/` (a path), contains `@` (a `user@host` title), or is the same as the agent name (for example `claude`).
-  - Cut the label to 32 characters and add `…` when it is longer.
+  - Cut the label to 20 characters, with `…` as the last character, when it is longer.
 - [ ] Result: `--self-test` prints one line per case and exits 0.
-- [ ] Unit check: `herdr-tab-autoname --self-test` passes a table that has the titles from fact 7, plus one case for each "no label" rule and one case for the 32-character cut.
+- [ ] Unit check: `herdr-tab-autoname --self-test` passes a table that has the titles from fact 7, plus one case for each "no label" rule and one case for the 20-character cut.
 - [ ] Live check: n/a, because this step does not touch herdr.
 - [ ] Perf check: n/a.
 
@@ -63,7 +64,7 @@ The steps run in order. They touch the same script, so they cannot run in parall
   2. For each tab, find its agent pane. Use the tab's focused pane if an agent runs in it. If not, use the agent pane with the lowest pane number. If the tab has no agent, skip the tab.
   3. Make the new label with `label_from_title`. If the result is "no label", skip the tab.
   4. Decide who owns the current label:
-     - The script may rename the tab if the current label is the tab's number as text (the tab has no name).
+     - The script may rename the tab if the current label is the tab's position as text (the tab has no name).
      - The script may rename the tab if the current label is the same as the last label that the script set for this `tab_id` (from the state file).
      - In all other cases you named the tab, so the script does not touch it. This keeps any name you set with the `rename_tab` key.
   5. If the new label is different from the current label, run `herdr tab rename`, then save the new label in the state file.
@@ -85,11 +86,11 @@ The steps run in order. They touch the same script, so they cannot run in parall
 
 - [ ] Depends on: step 2.
 - [ ] Files: `~/.local/bin/herdr-tab-autoname` (the default mode runs a pass every 2 seconds), and `~/.config/systemd/user/herdr-tab-autoname.service`.
-- [ ] Change: with no flags, the script runs a pass, sleeps 2 seconds, and repeats. A failed pass logs one line to the journal and the loop continues. The unit has `ExecStart=%h/.local/bin/herdr-tab-autoname`, `Restart=on-failure`, and `WantedBy=default.target`.
+- [ ] Change: with no flags, the script runs a pass, sleeps 2 seconds, and repeats. A failed pass does not stop the loop. The script logs one line when passes start to fail and one line when they work again, so a TUI that is closed all day does not fill the journal. The unit has `ExecStart=%h/.local/bin/herdr-tab-autoname`, `Restart=on-failure`, and `WantedBy=default.target`.
 - [ ] Result: after `systemctl --user enable --now herdr-tab-autoname`, new agent tabs get a name within about 2 seconds after the agent sets its title.
 - [ ] Unit check: n/a.
 - [ ] Live check, scenario D: open a new tab, start `claude`, and send one prompt. It passes if the tab label changes from its number to the chat title within 5 seconds of the title change in the snapshot.
-- [ ] Live check, scenario E: run the script with a `PATH` that has a fake `herdr` that always exits 1, for 10 seconds. It passes if the script keeps running and logs one line for each failed pass. This tests the case when the server is down, without stopping your real server.
+- [ ] Live check, scenario E: run the script with `HERDR_SOCKET_PATH` set to a socket that does not exist, for 5 seconds. It passes if the script keeps running and logs exactly one `waiting for the herdr server: ... server_not_running` line. This tests the case when the server is down, without stopping your real server.
 - [ ] Perf check: the metric is the CPU time of the service. The probe is `systemctl --user show herdr-tab-autoname -p CPUUsageNSec` read 10 minutes apart. There is no trunk baseline, because the service is new. It fails if it uses more than 6 seconds of CPU in 10 minutes (1%).
 
 ## Decisions
@@ -98,7 +99,7 @@ The operator made these choices on 2026-12-03.
 
 1. **When the agent exits, the tab keeps the last chat title.** The CLI cannot bring the number back (fact 4). The script still updates the title if a new agent starts in that tab.
 2. **Tabs with no agent keep their number.** The script does not touch them.
-3. **Tab names stop at 32 characters**, with `…` at the end of a longer title.
+3. **Tab names stop at 20 characters**, with `…` at the end of a longer title. (Changed from 32 during the build.)
 4. **The script uses the default session only.** It does not rename tabs in sessions that `herdr --session <name>` starts.
 
 ## What this plan does not do
@@ -108,4 +109,4 @@ The operator made these choices on 2026-12-03.
 
 ## What stays unproven
 
-- How the `herdr` CLI acts when the server is down. Scenario E uses a fake, and the 2-second timeout in step 2 covers a CLI that hangs.
+- That the snapshot keeps display order after you move a tab with `move_tab_previous` or `move_tab_next`. The CLI has no move command, so the build did not test it. If the order is wrong, the script skips an unnamed tab that you moved, because its label does not match the position the script expects. Tabs that the script already named are not affected, because the state file identifies them.
