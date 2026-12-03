@@ -7,26 +7,32 @@ Names tabs in the [herdr](https://herdr.dev) terminal user interface after the c
 - Names stop at 24 characters.
 - The program uses the default session only, not `herdr --session <name>`.
 
-## Requirements
-
-- Linux with systemd, herdr 0.9.5 or later (socket protocol 22), and a Rust toolchain with `cargo`.
-- The herdr server socket at `~/.config/herdr/herdr.sock`. To use another socket, set `HERDR_SOCKET_PATH` in the unit file.
-
 ## Install
+
+On Linux (x86_64 or aarch64) with systemd and herdr 0.9.5 or later, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/prasetiady/herdr-tab-autoname/main/install.sh | sh
+```
+
+The [install script](install.sh) downloads the binary for your CPU from the latest release, checks its SHA-256 checksum, and starts it as a systemd user service. It needs `curl` and `sha256sum`, and it never uses `sudo`. To update, run the same command again.
+
+The program talks to the herdr server socket at `~/.config/herdr/herdr.sock`. To use another socket, set `HERDR_SOCKET_PATH` in the unit file.
+
+### Build from source
+
+With a Rust toolchain, run:
 
 ```sh
 git clone https://github.com/prasetiady/herdr-tab-autoname.git
 cd herdr-tab-autoname
-cargo test --release
-cargo build --release
+cargo build --release --locked
 mkdir -p ~/.local/bin ~/.config/systemd/user
 install -m 755 target/release/herdr-tab-autoname ~/.local/bin/
 cp systemd/herdr-tab-autoname.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now herdr-tab-autoname
 ```
-
-To update, run `git pull`, then `cargo build --release`, the `install` command, and `systemctl --user restart herdr-tab-autoname`.
 
 ## Use
 
@@ -37,13 +43,15 @@ To update, run `git pull`, then `cargo build --release`, the `install` command, 
 ## Uninstall
 
 ```sh
-systemctl --user disable --now herdr-tab-autoname
-rm ~/.config/systemd/user/herdr-tab-autoname.service ~/.local/bin/herdr-tab-autoname
-rm -r ~/.local/state/herdr-tab-autoname
+curl -fsSL https://raw.githubusercontent.com/prasetiady/herdr-tab-autoname/main/install.sh | sh -s -- --uninstall
 ```
 
 Tabs keep the names that the program set.
 
 ## How it works
 
-The program keeps one connection to the herdr socket and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set. For the design, see [the implementation plan](docs/plan.md).
+The program keeps one connection to the herdr socket (protocol 22) and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set. For the design, see [the implementation plan](docs/plan.md).
+
+## Release
+
+To publish a release, bump `version` in `Cargo.toml`, commit, and push a tag such as `v0.3.0`. The [release workflow](.github/workflows/release.yml) tests the code, builds static binaries for x86_64 and aarch64, and publishes them with their checksums.

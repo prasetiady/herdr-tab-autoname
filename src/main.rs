@@ -396,13 +396,14 @@ fn run_loop() -> ! {
     }
 }
 
-const USAGE: &str = "usage: herdr-tab-autoname [--once [--dry-run]]
+const USAGE: &str = "usage: herdr-tab-autoname [--once [--dry-run]] [--version]
 
 Name herdr TUI tabs after the coding agent's live terminal title.
 
 With no options, run until stopped and rename tabs when herdr reports a change.
   --once      run one pass and exit
-  --dry-run   with --once, print the renames and change nothing";
+  --dry-run   with --once, print the renames and change nothing
+  --version   print the version and exit";
 
 fn main() -> ExitCode {
     let (mut once, mut dry_run) = (false, false);
@@ -410,6 +411,10 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--once" => once = true,
             "--dry-run" => dry_run = true,
+            "-V" | "--version" => {
+                println!("herdr-tab-autoname {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
