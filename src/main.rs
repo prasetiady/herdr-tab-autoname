@@ -49,7 +49,7 @@ const GENERIC_TITLES: &[&str] = &["claude", "claude code", "opencode", "codex", 
 /// Tab id to the label this program set on that tab.
 type State = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Tab {
     tab_id: String,
     /// 1-based position in its workspace. An unnamed tab shows this as its label.
@@ -66,23 +66,6 @@ struct Rename {
     new: String,
 }
 
-enum PassError {
-    /// The herdr CLI failed: no server, a timeout, or an error reply.
-    Herdr(String),
-    /// Anything else: an unexpected snapshot or a failed state write.
-    Other(String),
-}
-
-fn is_path(text: &str) -> bool {
-    let mut chars = text.chars();
-    match (chars.next(), chars.next(), chars.next()) {
-        (Some('~' | '/'), _, _) => true,
-        (Some(c), Some(':'), Some('\\')) => c.is_ascii_alphabetic(),
-        _ => false,
-    }
-}
-
-/// Return the tab label for an agent title, or None when the title is not useful.
 /// Characters that change how text around them displays without showing
 /// themselves: direction overrides and isolates, and zero-width characters.
 /// A title could use them to make a tab name read as something else.
@@ -90,6 +73,7 @@ fn is_hidden_format_char(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
+/// Return the tab label for an agent title, or None when the title is not useful.
 fn label_from_title(title: &str, agent: &str) -> Option<String> {
     let visible: String = title
         .chars()
@@ -102,8 +86,8 @@ fn label_from_title(title: &str, agent: &str) -> Option<String> {
             text = rest.trim().to_string();
         }
     }
-    let text = text.trim_start_matches('-').trim(); // the herdr CLI would read a leading "-" as a flag
-    if text.is_empty() || is_path(text) || text.contains('@') {
+    // Skip a path (a shell's working folder) and a user@host prompt.
+    if text.is_empty() || text.starts_with(['~', '/']) || text.contains('@') {
         return None;
     }
     let lower = text.to_lowercase();
@@ -114,7 +98,7 @@ fn label_from_title(title: &str, agent: &str) -> Option<String> {
         let cut: String = text.chars().take(MAX_LEN - 1).collect();
         return Some(format!("{}…", cut.trim_end()));
     }
-    Some(text.to_string())
+    Some(text)
 }
 
 fn pane_number(pane_id: &str) -> u64 {
@@ -265,12 +249,10 @@ fn save_state(state: &State) -> std::io::Result<()> {
 }
 
 /// Run one pass and return the planned or applied renames.
-fn run_pass(dry_run: bool, log: &dyn Fn(&str)) -> Result<Vec<Rename>, PassError> {
-    let result = request("session.snapshot", json!({})).map_err(PassError::Herdr)?;
-    let snapshot = result
-        .get("snapshot")
-        .ok_or_else(|| PassError::Other("snapshot reply has no snapshot".into()))?;
-    let tabs = tabs_from_snapshot(snapshot).map_err(PassError::Other)?;
+fn run_pass(dry_run: bool, log: &dyn Fn(&str)) -> Result<Vec<Rename>, String> {
+    let result = request("session.snapshot", json!({}))?;
+    let snapshot = result.get("snapshot").ok_or("session.snapshot: reply has no snapshot")?;
+    let tabs = tabs_from_snapshot(snapshot)?;
     let state = load_state();
     let (renames, mut new_state) = plan_renames(&tabs, &state);
     for r in &renames {
@@ -290,7 +272,7 @@ fn run_pass(dry_run: bool, log: &dyn Fn(&str)) -> Result<Vec<Rename>, PassError>
         }
     }
     if !dry_run && new_state != state {
-        save_state(&new_state).map_err(|e| PassError::Other(format!("cannot write state: {e}")))?;
+        save_state(&new_state).map_err(|e| format!("cannot write state: {e}"))?;
     }
     Ok(renames)
 }
@@ -350,7 +332,7 @@ fn read_event(events: &mut BufReader<UnixStream>, line: &mut String, timeout: Op
 fn pass_and_log(log: &dyn Fn(&str), pass_failing: &mut bool) {
     match run_pass(false, log) {
         Ok(_) => *pass_failing = false,
-        Err(PassError::Herdr(e) | PassError::Other(e)) => {
+        Err(e) => {
             if !*pass_failing {
                 log(&format!("pass failed: {e}"));
             }
@@ -459,7 +441,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(PassError::Herdr(e) | PassError::Other(e)) => {
+        Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
@@ -482,14 +464,10 @@ mod tests {
             ("OC | ", "opencode", None),
             ("~/src/api", "claude", None),
             ("/home/user/src/api", "claude", None),
-            ("C:\\src\\api", "claude", None),
             ("user@laptop: ~", "claude", None),
             ("claude", "claude", None),
             ("Claude Code", "claude", None),
             ("OpenCode", "opencode", None),
-            ("--dry-run deploy", "claude", Some("dry-run deploy")),
-            ("--/tmp/x", "claude", None),
-            ("-claude", "claude", None),
             (&full, "claude", Some(&full)),
             (&format!("{full}A"), "claude", Some(&cut)),
             ("Herdr TUI automatic session naming", "claude", Some("Herdr TUI automatic ses…")),
