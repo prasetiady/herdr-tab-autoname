@@ -1,0 +1,16 @@
+[package]
+name = "herdr-tab-autoname"
+version = "0.2.0"
+edition = "2021"
+description = "Name herdr TUI tabs after the coding agent's live terminal title"
+repository = "https://github.com/prasetiady/herdr-tab-autoname"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

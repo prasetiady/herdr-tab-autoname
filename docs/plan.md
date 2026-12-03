@@ -110,3 +110,12 @@ The operator made these choices on 2026-12-03.
 ## What stays unproven
 
 - That the snapshot keeps display order after you move a tab with `move_tab_previous` or `move_tab_next`. The CLI has no move command, so the build did not test it. If the order is wrong, the script skips an unnamed tab that you moved, because its label does not match the position the script expects. Tabs that the script already named are not affected, because the state file identifies them.
+
+## Rust rewrite
+
+On 2026-12-03 the Python script was rewritten in Rust (`src/main.rs`), with the same rules, the same state file, and the same unit file. One change came with it: while passes fail, for example when no herdr server runs, the program checks every 30 seconds instead of every 2.
+
+- The `cargo test` tests cover the same cases as the Python `--self-test`, plus a non-ASCII title.
+- Live, the Rust binary planned the same renames as the Python script, renamed a handed-back tab after 1.6 seconds, and kept a manual name.
+- With a fake `herdr` that failed for the first 10 seconds, the program logged one line, checked again at second 30, and then ran a pass every 2 seconds.
+- The service's resident memory dropped from 17.8 MB to 2.8 MB.
