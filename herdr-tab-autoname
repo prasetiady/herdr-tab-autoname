@@ -28,11 +28,7 @@ TITLE_PREFIXES = ("OC |",)
 # Titles that name the agent program rather than the work.
 GENERIC_TITLES = {"claude", "claude code", "opencode", "codex", "gemini", "terminal"}
 
-STATE_PATH = os.path.join(
-    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-    "herdr-tab-autoname",
-    "state.json",
-)
+STATE_PATH = os.path.expanduser("~/.local/state/herdr-tab-autoname/state.json")
 
 
 def label_from_title(title, agent):
@@ -41,14 +37,12 @@ def label_from_title(title, agent):
     for prefix in TITLE_PREFIXES:
         if text.startswith(prefix):
             text = text[len(prefix):].strip()
+    text = text.lstrip("-").strip()  # the herdr CLI would read a leading "-" as a flag
     if not text:
         return None
     if re.match(r"^[~/]|^[A-Za-z]:\\", text) or "@" in text:
         return None
     if text.lower() in GENERIC_TITLES or text.lower() == (agent or "").lower():
-        return None
-    text = text.lstrip("-").strip()  # the herdr CLI would read a leading "-" as a flag
-    if not text:
         return None
     if len(text) > MAX_LEN:
         text = text[: MAX_LEN - 1].rstrip() + "…"
@@ -69,6 +63,8 @@ SELF_TESTS = [
     ("Claude Code", "claude", None),
     ("OpenCode", "opencode", None),
     ("--dry-run deploy", "claude", "dry-run deploy"),
+    ("--/tmp/x", "claude", None),
+    ("-claude", "claude", None),
     ("A" * 20, "claude", "A" * 20),
     ("A" * 21, "claude", "A" * 19 + "…"),
     ("Herdr TUI automatic session naming", "claude", "Herdr TUI automatic…"),
@@ -180,6 +176,8 @@ def herdr(*args):
         reply = {}
     if proc.returncode != 0 or "result" not in reply:
         error = reply.get("error") or {}
+        if not isinstance(error, dict):
+            error = {"code": str(error)}
         detail = error.get("code") or (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
         raise HerdrError(f"herdr {args[0]} {args[1]}: {detail}")
     return reply["result"]
@@ -303,6 +301,10 @@ def loop():
         except HerdrError as exc:
             if failing is not True:
                 log(f"waiting for the herdr server: {exc}")
+            failing = True
+        except Exception as exc:  # a bad snapshot or a failed state write must not stop the service
+            if failing is not True:
+                log(f"pass failed: {exc!r}")
             failing = True
         time.sleep(INTERVAL_SECONDS)
 
