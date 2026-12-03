@@ -28,6 +28,10 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The herdr socket protocol this program was built and tested against.
+const SUPPORTED_PROTOCOL: u64 = 22;
+const UPDATE_COMMAND: &str = "curl -fsSL https://raw.githubusercontent.com/prasetiady/herdr-tab-autoname/main/install.sh | sh";
+
 /// herdr events that can change which tabs need a new name. A `pane_updated`
 /// event counts only when the pane's title changed.
 const SUBSCRIPTIONS: &[&str] = &[
@@ -303,15 +307,49 @@ fn is_relevant(line: &str, titles: &mut HashMap<String, String>) -> bool {
     }
 }
 
+/// What the herdr server says about itself in reply to `ping`.
+struct Server {
+    version: String,
+    protocol: u64,
+}
+
+fn ping() -> Result<Server, String> {
+    let pong = request("ping", json!({}))?;
+    Ok(Server {
+        version: str_field(&pong, "version").unwrap_or("unknown").to_string(),
+        protocol: pong.get("protocol").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// A sentence about the protocol mismatch, or None when herdr speaks the supported protocol.
+fn protocol_mismatch(server: &Server) -> Option<String> {
+    (server.protocol != SUPPORTED_PROTOCOL).then(|| {
+        format!(
+            "herdr {} uses socket protocol {}, but herdr-tab-autoname {} was built for protocol {SUPPORTED_PROTOCOL}.",
+            server.version,
+            server.protocol,
+            env!("CARGO_PKG_VERSION"),
+        )
+    })
+}
+
+enum SubscribeError {
+    /// No server answered on the socket.
+    Unreachable(String),
+    /// The server answered but refused the subscription.
+    Rejected(String),
+}
+
 /// Open the event subscription. Returns the stream, ready to read events.
-fn subscribe() -> Result<BufReader<UnixStream>, String> {
-    let mut stream = connect().map_err(|e| e.to_string())?;
+fn subscribe() -> Result<BufReader<UnixStream>, SubscribeError> {
+    let unreachable = |e: io::Error| SubscribeError::Unreachable(e.to_string());
+    let mut stream = connect().map_err(unreachable)?;
     let subscriptions: Vec<Value> = SUBSCRIPTIONS.iter().map(|t| json!({"type": t})).collect();
-    send(&mut stream, "events.subscribe", json!({"subscriptions": subscriptions})).map_err(|e| e.to_string())?;
+    send(&mut stream, "events.subscribe", json!({"subscriptions": subscriptions})).map_err(unreachable)?;
     let mut events = BufReader::new(stream);
     let mut line = String::new();
-    events.read_line(&mut line).map_err(|e| e.to_string())?;
-    parse_reply("events.subscribe", &line)?;
+    events.read_line(&mut line).map_err(unreachable)?;
+    parse_reply("events.subscribe", &line).map_err(SubscribeError::Rejected)?;
     Ok(events)
 }
 
@@ -329,12 +367,16 @@ fn read_event(events: &mut BufReader<UnixStream>, line: &mut String, timeout: Op
 }
 
 /// Run a pass and log its failure once, until a pass works again.
-fn pass_and_log(log: &dyn Fn(&str), pass_failing: &mut bool) {
+/// `hint` is added to the log line when herdr speaks another protocol.
+fn pass_and_log(log: &dyn Fn(&str), pass_failing: &mut bool, hint: Option<&str>) {
     match run_pass(false, log) {
         Ok(_) => *pass_failing = false,
         Err(e) => {
             if !*pass_failing {
-                log(&format!("pass failed: {e}"));
+                match hint {
+                    Some(hint) => log(&format!("pass failed: {e}. {hint}")),
+                    None => log(&format!("pass failed: {e}")),
+                }
             }
             *pass_failing = true;
         }
@@ -342,11 +384,11 @@ fn pass_and_log(log: &dyn Fn(&str), pass_failing: &mut bool) {
 }
 
 /// Watch one connection until it ends. Each burst of relevant events gives one pass.
-fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str)) -> io::Error {
+fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str), hint: Option<&str>) -> io::Error {
     let mut titles = HashMap::new();
     let mut pass_failing = false;
     let mut line = String::new();
-    pass_and_log(log, &mut pass_failing);
+    pass_and_log(log, &mut pass_failing, hint);
     loop {
         // Sleep until herdr sends an event. No timeout, so no wakeups while nothing changes.
         match read_event(&mut events, &mut line, None) {
@@ -370,28 +412,53 @@ fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str)) -> io::Error {
                 Err(e) => return e,
             }
         }
-        pass_and_log(log, &mut pass_failing);
+        pass_and_log(log, &mut pass_failing, hint);
     }
 }
 
 /// Run until stopped: connect, watch, and reconnect when the server goes away.
 fn run_loop() -> ! {
     let log = |text: &str| println!("{text}");
-    let mut waiting = false;
+    let retry = RETRY_INTERVAL.as_secs();
+    // The last problem logged, so that a problem that repeats is logged once.
+    let mut last_problem = String::new();
+    let report = |last_problem: &mut String, problem: String| {
+        if problem != *last_problem {
+            log(&problem);
+            *last_problem = problem;
+        }
+    };
     loop {
+        let mismatch = match ping() {
+            Ok(server) => protocol_mismatch(&server),
+            Err(e) => {
+                report(&mut last_problem, format!("waiting for the herdr server: {e} (retrying every {retry} s)"));
+                thread::sleep(RETRY_INTERVAL);
+                continue;
+            }
+        };
         match subscribe() {
             Ok(events) => {
-                waiting = false;
+                last_problem.clear();
                 log("connected to the herdr server");
-                let error = watch(events, &log);
+                let warning = mismatch.map(|m| format!("{m} If tabs stop getting names, update herdr-tab-autoname: {UPDATE_COMMAND}"));
+                if let Some(warning) = &warning {
+                    log(warning);
+                }
+                let error = watch(events, &log, warning.as_deref());
                 log(&format!("disconnected: {error}"));
                 thread::sleep(RECONNECT_DELAY);
             }
-            Err(e) => {
-                if !waiting {
-                    log(&format!("waiting for the herdr server: {e} (retrying every {} s)", RETRY_INTERVAL.as_secs()));
-                }
-                waiting = true;
+            Err(SubscribeError::Unreachable(e)) => {
+                report(&mut last_problem, format!("waiting for the herdr server: {e} (retrying every {retry} s)"));
+                thread::sleep(RETRY_INTERVAL);
+            }
+            Err(SubscribeError::Rejected(e)) => {
+                let mismatch = mismatch.map(|m| m + " ").unwrap_or_default();
+                report(
+                    &mut last_problem,
+                    format!("herdr refused the event subscription ({e}). {mismatch}Update herdr-tab-autoname: {UPDATE_COMMAND} (retrying every {retry} s)"),
+                );
                 thread::sleep(RETRY_INTERVAL);
             }
         }
@@ -569,5 +636,14 @@ mod tests {
         assert_eq!(parse_reply("m", r#"{"id":"x","error":{"code":"server_not_running","message":"no"}}"#), Err("m: server_not_running".into()));
         assert!(parse_reply("m", "").is_err(), "an empty reply is an error");
         assert!(parse_reply("m", r#"{"id":"x"}"#).is_err(), "a reply without a result is an error");
+    }
+
+    #[test]
+    fn warns_about_other_protocols() {
+        let server = |protocol| Server { version: "9.9.9".into(), protocol };
+        assert!(protocol_mismatch(&server(SUPPORTED_PROTOCOL)).is_none(), "the supported protocol gives no warning");
+        let mismatch = protocol_mismatch(&server(23)).expect("another protocol gives a warning");
+        assert!(mismatch.starts_with("herdr 9.9.9 uses socket protocol 23"), "{mismatch}");
+        assert!(mismatch.ends_with(&format!("built for protocol {SUPPORTED_PROTOCOL}.")), "{mismatch}");
     }
 }

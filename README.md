@@ -50,8 +50,12 @@ Tabs keep the names that the program set.
 
 ## How it works
 
-The program keeps one connection to the herdr socket (protocol 22) and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set.
+The program keeps one connection to the herdr socket (protocol 22) and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. If herdr reports a socket protocol other than 22, the log says so and gives the update command. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set.
 
 ## Release
 
 To publish a release, bump `version` in `Cargo.toml`, commit, and push a tag such as `v0.3.0`. The [release workflow](.github/workflows/release.yml) tests the code, builds static binaries for x86_64 and aarch64, and publishes them with their checksums.
+
+## License
+
+[MIT](LICENSE)

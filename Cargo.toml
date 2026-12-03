@@ -4,6 +4,7 @@ version = "0.3.3"
 edition = "2021"
 description = "Name herdr TUI tabs after the coding agent's live terminal title"
 repository = "https://github.com/prasetiady/herdr-tab-autoname"
+license = "MIT"
 
 [dependencies]
 serde_json = "1"
