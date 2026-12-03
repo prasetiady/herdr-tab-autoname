@@ -48,7 +48,7 @@ install() {
 	trap 'rm -rf "$tmp"' EXIT
 	asset="$NAME-$arch-linux"
 	for file in "$asset" "$asset.sha256" "$NAME.service" "$NAME.service.sha256"; do
-		curl -fsSL --proto '=https,file' -o "$tmp/$file" "$BASE_URL/$file" || die "cannot download $BASE_URL/$file"
+		curl -fsSL --proto '=https,file' --proto-redir '=https' -o "$tmp/$file" "$BASE_URL/$file" || die "cannot download $BASE_URL/$file"
 	done
 	(cd "$tmp" && sha256sum --check --quiet "$asset.sha256" "$NAME.service.sha256") || die "checksum mismatch; nothing was installed"
 

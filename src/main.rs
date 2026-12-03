@@ -12,6 +12,7 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -82,8 +83,20 @@ fn is_path(text: &str) -> bool {
 }
 
 /// Return the tab label for an agent title, or None when the title is not useful.
+/// Characters that change how text around them displays without showing
+/// themselves: direction overrides and isolates, and zero-width characters.
+/// A title could use them to make a tab name read as something else.
+fn is_hidden_format_char(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn label_from_title(title: &str, agent: &str) -> Option<String> {
-    let mut text = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let visible: String = title
+        .chars()
+        .filter(|c| !is_hidden_format_char(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut text = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     for prefix in TITLE_PREFIXES {
         if let Some(rest) = text.strip_prefix(prefix) {
             text = rest.trim().to_string();
@@ -238,8 +251,15 @@ fn save_state(state: &State) -> std::io::Result<()> {
     let directory = path.parent().expect("state path has a parent");
     fs::create_dir_all(directory)?;
     let tmp = directory.join(format!(".state-{}.json", std::process::id()));
-    let text = serde_json::to_string_pretty(state).expect("a string map serializes");
-    fs::write(&tmp, text + "\n").and_then(|_| fs::rename(&tmp, &path)).inspect_err(|_| {
+    let text = serde_json::to_string_pretty(state).expect("a string map serializes") + "\n";
+    // The file holds chat titles, so only the owner may read it.
+    let _ = fs::remove_file(&tmp);
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        fs::rename(&tmp, &path)
+    };
+    write().inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
 }
@@ -474,6 +494,10 @@ mod tests {
             (&format!("{full}A"), "claude", Some(&cut)),
             ("Herdr TUI automatic session naming", "claude", Some("Herdr TUI automatic ses…")),
             ("Ünïcödé títle that is long", "claude", Some("Ünïcödé títle that is l…")),
+            ("Fix \u{202E}nigol\u{202C} page", "claude", Some("Fix nigol page")),
+            ("\u{2067}Fix login\u{2069}\u{200B}", "claude", Some("Fix login")),
+            ("\u{FEFF}\u{200D}", "claude", None),
+            ("Fix\u{7}login\u{1b}", "claude", Some("Fix login")),
         ];
         for (title, agent, expected) in cases {
             assert_eq!(label_from_title(title, agent).as_deref(), *expected, "title {title:?}");
