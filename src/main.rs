@@ -15,7 +15,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-const MAX_LEN: usize = 20;
+const MAX_LEN: usize = 24;
 /// Time between passes while the herdr server answers.
 const INTERVAL: Duration = Duration::from_secs(2);
 /// Time between passes while passes fail, for example when no server runs.
@@ -349,8 +349,8 @@ mod tests {
 
     #[test]
     fn labels_from_titles() {
-        let a20 = "A".repeat(20);
-        let cut = format!("{}…", "A".repeat(19));
+        let full = "A".repeat(MAX_LEN);
+        let cut = format!("{}…", "A".repeat(MAX_LEN - 1));
         let cases: &[(&str, &str, Option<&str>)] = &[
             ("OC | Fix login redirect", "opencode", Some("Fix login redirect")),
             ("Fix login redirect", "claude", Some("Fix login redirect")),
@@ -367,10 +367,10 @@ mod tests {
             ("--dry-run deploy", "claude", Some("dry-run deploy")),
             ("--/tmp/x", "claude", None),
             ("-claude", "claude", None),
-            (&a20, "claude", Some(&a20)),
-            (&format!("{a20}A"), "claude", Some(&cut)),
-            ("Herdr TUI automatic session naming", "claude", Some("Herdr TUI automatic…")),
-            ("Ünïcödé títle that is long", "claude", Some("Ünïcödé títle that…")),
+            (&full, "claude", Some(&full)),
+            (&format!("{full}A"), "claude", Some(&cut)),
+            ("Herdr TUI automatic session naming", "claude", Some("Herdr TUI automatic ses…")),
+            ("Ünïcödé títle that is long", "claude", Some("Ünïcödé títle that is l…")),
         ];
         for (title, agent, expected) in cases {
             assert_eq!(label_from_title(title, agent).as_deref(), *expected, "title {title:?}");

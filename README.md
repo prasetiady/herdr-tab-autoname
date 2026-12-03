@@ -4,7 +4,7 @@ Names tabs in the [herdr](https://herdr.dev) terminal user interface after the c
 
 - The program renames a tab only when an agent runs in it, and only when the tab has no name or has a name that the program set. Names that you give stay.
 - When the agent exits, the tab keeps the last title.
-- Names stop at 20 characters.
+- Names stop at 24 characters.
 - The program uses the default session only, not `herdr --session <name>`.
 
 ## Requirements

@@ -49,9 +49,9 @@ The steps run in order. They touch the same script, so they cannot run in parall
 - [x] Change: turn an agent's `terminal_title_stripped` into a tab label, or into "no label". The rules copy herdr-app's `label()` in `~/.config/herdr-app/mods/tabs/main.js`:
   - Remove a known agent prefix. The first entry is `OC | ` for OpenCode. The prefixes live in one table at the top of the script.
   - Return "no label" when the result is empty, starts with `~` or `/` (a path), contains `@` (a `user@host` title), or is the same as the agent name (for example `claude`).
-  - Cut the label to 20 characters, with `…` as the last character, when it is longer.
+  - Cut the label to 24 characters, with `…` as the last character, when it is longer.
 - [x] Result: `--self-test` prints one line per case and exits 0.
-- [x] Unit check: `herdr-tab-autoname --self-test` passes a table that has the titles from fact 7, plus one case for each "no label" rule and one case for the 20-character cut.
+- [x] Unit check: `herdr-tab-autoname --self-test` passes a table that has the titles from fact 7, plus one case for each "no label" rule and one case for the 24-character cut.
 - [x] Live check: n/a, because this step does not touch herdr.
 - [x] Perf check: n/a.
 
@@ -99,7 +99,7 @@ The operator made these choices on 2026-12-03.
 
 1. **When the agent exits, the tab keeps the last chat title.** The CLI cannot bring the number back (fact 4). The script still updates the title if a new agent starts in that tab.
 2. **Tabs with no agent keep their number.** The script does not touch them.
-3. **Tab names stop at 20 characters**, with `…` at the end of a longer title. (Changed from 32 during the build.)
+3. **Tab names stop at 24 characters**, with `…` at the end of a longer title. (Changed from 32 to 20 during the build, then to 24 after use.)
 4. **The script uses the default session only.** It does not rename tabs in sessions that `herdr --session <name>` starts.
 
 ## What this plan does not do
