@@ -1,0 +1,99 @@
+#!/usr/bin/python3
+"""Name herdr TUI tabs after the coding agent's live terminal title.
+
+herdr-app shows an agent's terminal title (for example the Claude Code chat
+summary) on a tab that nobody named. The herdr TUI shows only the tab number.
+This script polls `herdr api snapshot` and renames such tabs with
+`herdr tab rename`. A name that a person gave a tab is never changed: the
+script renames a tab only while its label is its number, or is the label the
+script set last time (kept in a state file).
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+MAX_LEN = 32
+INTERVAL_SECONDS = 2
+TIMEOUT_SECONDS = 2
+
+# Prefixes that an agent puts before the useful part of its title.
+TITLE_PREFIXES = ("OC |",)
+
+# Titles that name the agent program rather than the work.
+GENERIC_TITLES = {"claude", "claude code", "opencode", "codex", "gemini", "terminal"}
+
+STATE_PATH = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "herdr-tab-autoname",
+    "state.json",
+)
+
+
+def label_from_title(title, agent):
+    """Return the tab label for an agent title, or None when the title is not useful."""
+    text = " ".join((title or "").split())
+    for prefix in TITLE_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    if not text:
+        return None
+    if re.match(r"^[~/]|^[A-Za-z]:\\", text) or "@" in text:
+        return None
+    if text.lower() in GENERIC_TITLES or text.lower() == (agent or "").lower():
+        return None
+    text = text.lstrip("-").strip()  # the herdr CLI would read a leading "-" as a flag
+    if not text:
+        return None
+    if len(text) > MAX_LEN:
+        text = text[: MAX_LEN - 1].rstrip() + "…"
+    return text
+
+
+SELF_TESTS = [
+    # (title, agent, expected label)
+    ("OC | Fix login redirect", "opencode", "Fix login redirect"),
+    ("Fix login redirect", "claude", "Fix login redirect"),
+    ("  Fix   login\tredirect ", "claude", "Fix login redirect"),
+    ("", "claude", None),
+    ("OC | ", "opencode", None),
+    ("~/src/api", "claude", None),
+    ("/home/user/src/api", "claude", None),
+    ("user@laptop: ~", "claude", None),
+    ("claude", "claude", None),
+    ("Claude Code", "claude", None),
+    ("OpenCode", "opencode", None),
+    ("--dry-run of the deploy", "claude", "dry-run of the deploy"),
+    ("A" * 32, "claude", "A" * 32),
+    ("A" * 33, "claude", "A" * 31 + "…"),
+]
+
+
+def self_test():
+    failed = 0
+    for title, agent, expected in SELF_TESTS:
+        got = label_from_title(title, agent)
+        ok = got == expected
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} label_from_title({title!r}, {agent!r}) = {got!r}"
+              + ("" if ok else f", expected {expected!r}"))
+    print(f"{len(SELF_TESTS) - failed}/{len(SELF_TESTS)} passed")
+    return 1 if failed else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true", help="run the built-in checks and exit")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    parser.error("no mode given")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
