@@ -1,6 +1,6 @@
 # Plan: automatic tab names in the herdr TUI
 
-Status: draft for review. Do not start the work until the operator approves it.
+Status: decisions made. Do not start the work until the operator approves the plan.
 
 ## Goal
 
@@ -92,14 +92,14 @@ The steps run in order. They touch the same script, so they cannot run in parall
 - [ ] Live check, scenario E: run the script with a `PATH` that has a fake `herdr` that always exits 1, for 10 seconds. It passes if the script keeps running and logs one line for each failed pass. This tests the case when the server is down, without stopping your real server.
 - [ ] Perf check: the metric is the CPU time of the service. The probe is `systemctl --user show herdr-tab-autoname -p CPUUsageNSec` read 10 minutes apart. There is no trunk baseline, because the service is new. It fails if it uses more than 6 seconds of CPU in 10 minutes (1%).
 
-## Decisions for you
+## Decisions
 
-These are choices about how the feature behaves. A test cannot settle them. Each has my recommendation.
+The operator made these choices on 2026-12-03.
 
-1. **When the agent exits, what does the tab show?** The CLI cannot bring the number back (fact 4). The options are to keep the last chat title, or to set the label to the number as text, for example `"2"`. The second option looks the same, but it becomes a fixed name, so it does not change when herdr renumbers tabs. I recommend keeping the last title.
-2. **Tabs with no agent.** I recommend that they keep their number. The other option is to name them after the folder or the program in the foreground, but herdr already names the workspace after the folder.
-3. **Maximum label length.** I recommend 32 characters.
-4. **Named sessions.** The script talks to the default session only. If you use `herdr --session <name>`, say so, and the script can take a session list.
+1. **When the agent exits, the tab keeps the last chat title.** The CLI cannot bring the number back (fact 4). The script still updates the title if a new agent starts in that tab.
+2. **Tabs with no agent keep their number.** The script does not touch them.
+3. **Tab names stop at 32 characters**, with `…` at the end of a longer title.
+4. **The script uses the default session only.** It does not rename tabs in sessions that `herdr --session <name>` starts.
 
 ## What this plan does not do
 
@@ -108,5 +108,4 @@ These are choices about how the feature behaves. A test cannot settle them. Each
 
 ## What stays unproven
 
-- How herdr numbers tabs after you close one (decision 1 depends on it only if you pick the number option).
 - How the `herdr` CLI acts when the server is down. Scenario E uses a fake, and the 2-second timeout in step 2 covers a CLI that hangs.
