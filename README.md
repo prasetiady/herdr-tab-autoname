@@ -2,7 +2,8 @@
 
 Names tabs in the [herdr](https://herdr.dev) terminal user interface after the coding agent's terminal title, as herdr-app does. Without it, an unnamed tab shows only its number.
 
-- The program renames a tab only when an agent runs in it, and only when the tab has no name or has a name that the program set. Names that you give stay.
+- The program renames a tab only when an agent runs in it, and only when the tab has no name, has the name of the folder that one of its panes is in, or has a name that the program set. Other names that you give stay.
+- A folder name counts as automatic because shell hooks, such as the one in Omarchy, name each new tab after its folder. Those hooks do not touch the tab again after the program renames it.
 - When the agent exits, the tab keeps the last title.
 - Names stop at 24 characters.
 - The program uses the default session only, not `herdr --session <name>`.
@@ -50,7 +51,7 @@ Tabs keep the names that the program set.
 
 ## How it works
 
-The program keeps one connection to the herdr socket (protocol 22) and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. If herdr reports a socket protocol other than 22, the log says so and gives the update command. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set.
+The program keeps one connection to the herdr socket (protocol 22) and sleeps until herdr sends an event: a terminal title change, or a tab that is created, closed, moved, or renamed. It then reads a snapshot and names each agent tab after the title of its focused agent pane, when the tab label is its position, a pane folder name, or the last name that the program set. With no changes it does not wake up at all. While no herdr server runs, it tries to connect every 30 seconds. The systemd unit runs it at idle CPU and disk priority. If herdr reports a socket protocol other than 22, the log says so and gives the update command. It removes prefixes such as `OC | `. It skips titles that are a path, that contain `@`, or that are only the agent's name. The file `~/.local/state/herdr-tab-autoname/state.json` records the names that the program set.
 
 ## Release
 

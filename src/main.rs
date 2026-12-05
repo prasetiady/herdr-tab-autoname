@@ -6,15 +6,17 @@
 //! sleeps until herdr reports a change: a terminal title, or a tab that is
 //! created, closed, moved, or renamed. Then it reads a snapshot and renames
 //! tabs. A name that a person gave a tab is never changed: a tab is renamed
-//! only while its label is its position, or is the label this program set
-//! last time (kept in a state file).
+//! only while its label is its position, the name of a folder that one of its
+//! panes is in, or the label this program set last time (kept in a state file).
+//! Shell hooks such as Omarchy's name each tab after its folder, so a folder
+//! name counts as automatic.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 use std::{env, fs, thread};
@@ -59,6 +61,9 @@ struct Tab {
     /// 1-based position in its workspace. An unnamed tab shows this as its label.
     position: usize,
     label: String,
+    /// Names of the folders that the tab's panes are in. A shell hook can set
+    /// one of these as the label, so they count as automatic labels.
+    folders: Vec<String>,
     agent: Option<String>,
     title: Option<String>,
 }
@@ -112,6 +117,15 @@ fn pane_number(pane_id: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// The last part of a path, as a shell hook names a tab: `/` for the root.
+fn folder_name(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned());
+    Some(name.unwrap_or_else(|| "/".to_string()))
+}
+
 fn str_field<'a>(object: &'a Value, key: &str) -> Option<&'a str> {
     object.get(key).and_then(Value::as_str)
 }
@@ -132,6 +146,18 @@ fn tabs_from_snapshot(snapshot: &Value) -> Result<Vec<Tab>, String> {
             agents_by_tab.entry(tab_id).or_default().push(agent);
         }
     }
+    let mut folders_by_tab: HashMap<&str, Vec<String>> = HashMap::new();
+    for pane in array(snapshot, "panes") {
+        let Some(tab_id) = str_field(pane, "tab_id") else { continue };
+        let folders = folders_by_tab.entry(tab_id).or_default();
+        for key in ["cwd", "foreground_cwd"] {
+            if let Some(name) = str_field(pane, key).and_then(folder_name) {
+                if !folders.contains(&name) {
+                    folders.push(name);
+                }
+            }
+        }
+    }
     let mut positions: HashMap<&str, usize> = HashMap::new();
     let mut tabs = Vec::new();
     for tab in array(snapshot, "tabs") {
@@ -149,6 +175,7 @@ fn tabs_from_snapshot(snapshot: &Value) -> Result<Vec<Tab>, String> {
             tab_id: tab_id.to_string(),
             position: *position,
             label: label.to_string(),
+            folders: folders_by_tab.remove(tab_id).unwrap_or_default(),
             agent: lead.and_then(|a| str_field(a, "agent")).map(str::to_string),
             title: lead.and_then(|a| str_field(a, "terminal_title_stripped")).map(str::to_string),
         });
@@ -166,7 +193,9 @@ fn plan_renames(tabs: &[Tab], state: &State) -> (Vec<Rename>, State) {
         .collect();
     let mut renames = Vec::new();
     for tab in tabs {
-        let owned = tab.label == tab.position.to_string() || Some(&tab.label) == state.get(&tab.tab_id);
+        let owned = tab.label == tab.position.to_string()
+            || tab.folders.contains(&tab.label)
+            || Some(&tab.label) == state.get(&tab.tab_id);
         if !owned {
             new_state.remove(&tab.tab_id); // a person named it; never touch it again
             continue;
@@ -554,6 +583,7 @@ mod tests {
             tab_id: "w1:t1".into(),
             position: 1,
             label: label.into(),
+            folders: vec!["api".into()],
             agent: agent.map(Into::into),
             title: title.map(Into::into),
         }
@@ -570,8 +600,10 @@ mod tests {
         let cases: Vec<Case> = vec![
             ("unnamed tab gets the title", tab("1", Some("claude"), Some("Fix login")), state(&[]), rename("1", "Fix login"), Some("Fix login")),
             ("label the program set follows the title", tab("Old title", Some("claude"), Some("New title")), state(&[("w1:t1", "Old title")]), rename("Old title", "New title"), Some("New title")),
-            ("tab a person named is not changed", tab("api", Some("claude"), Some("Fix login")), state(&[]), None, None),
-            ("a person renamed it after the program: let go", tab("api", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Old title")]), None, None),
+            ("tab a person named is not changed", tab("backend", Some("claude"), Some("Fix login")), state(&[]), None, None),
+            ("a person renamed it after the program: let go", tab("backend", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Old title")]), None, None),
+            ("tab named after its folder by a shell hook gets the title", tab("api", Some("claude"), Some("Fix login")), state(&[]), rename("api", "Fix login"), Some("Fix login")),
+            ("folder-named tab with no agent keeps its name", tab("api", None, None), state(&[]), None, None),
             ("tab with no agent keeps its number", tab("1", None, None), state(&[]), None, None),
             ("agent exited: the last title stays", tab("Old title", None, None), state(&[("w1:t1", "Old title")]), None, Some("Old title")),
             ("title that gives no label changes nothing", tab("1", Some("claude"), Some("~/src/api")), state(&[]), None, None),
@@ -594,6 +626,11 @@ mod tests {
                 {"workspace_id": "w1", "tab_id": "w1:t2", "number": 4, "label": "2"},
                 {"workspace_id": "w2", "tab_id": "w2:t7", "number": 7, "label": "1"},
             ],
+            "panes": [
+                {"tab_id": "w1:t1", "pane_id": "w1:p2", "cwd": "/home/user/src/api", "foreground_cwd": "/home/user/src/api"},
+                {"tab_id": "w1:t1", "pane_id": "w1:p3", "cwd": "/home/user/src/web", "foreground_cwd": "/home/user/src/web/app"},
+                {"tab_id": "w2:t7", "pane_id": "w2:p1", "cwd": "/"},
+            ],
             "layouts": [
                 {"tab_id": "w1:t1", "focused_pane_id": "w1:p3"},
                 {"tab_id": "w1:t2", "focused_pane_id": "w1:p9"},
@@ -609,6 +646,9 @@ mod tests {
         assert_eq!(tabs[0].title.as_deref(), Some("OC | Focused"), "the focused agent pane wins in a split tab");
         assert_eq!(tabs[1].title.as_deref(), Some("Pane four"), "else the agent pane with the lowest number wins");
         assert_eq!(tabs.iter().map(|t| t.position).collect::<Vec<_>>(), [1, 2, 1], "position counts per workspace");
+        assert_eq!(tabs[0].folders, ["api", "web", "app"], "every pane folder of the tab, once each");
+        assert!(tabs[1].folders.is_empty(), "a tab with no pane data has no folders");
+        assert_eq!(tabs[2].folders, ["/"], "the root folder is named /");
         let (renames, _) = plan_renames(&tabs[1..2], &State::new());
         assert_eq!(renames[0].new, "Pane four", "an unnamed tab whose number differs from its position is renamed");
         assert!(tabs_from_snapshot(&json!({"tabs": [{"tab_id": "x"}]})).is_err(), "a malformed tab is an error");
