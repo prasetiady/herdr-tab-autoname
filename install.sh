@@ -58,7 +58,7 @@ install() {
 	mv -f "$BIN_DIR/$NAME.new" "$BIN_DIR/$NAME"
 	cp "$tmp/$NAME.service" "$UNIT_DIR/$NAME.service"
 	systemctl --user daemon-reload
-	systemctl --user enable "$NAME" >/dev/null 2>&1
+	systemctl --user enable "$NAME" >/dev/null 2>&1 || die "cannot enable the $NAME service; run: systemctl --user enable $NAME"
 	systemctl --user restart "$NAME"
 
 	say "Installed $("$BIN_DIR/$NAME" --version) and started the $NAME service."
