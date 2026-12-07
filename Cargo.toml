@@ -1,6 +1,6 @@
 [package]
 name = "herdr-tab-autoname"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Name herdr TUI tabs after the coding agent's live terminal title"
 repository = "https://github.com/prasetiady/herdr-tab-autoname"
