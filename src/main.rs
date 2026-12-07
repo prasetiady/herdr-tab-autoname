@@ -6,8 +6,9 @@
 //! sleeps until herdr reports a change: a terminal title, or a tab that is
 //! created, closed, moved, or renamed. Then it reads a snapshot and renames
 //! tabs. A name that a person gave a tab is never changed: a tab is renamed
-//! only while its label is its position, the name of a folder that one of its
-//! panes is in, or the label this program set last time (kept in a state file).
+//! only while its label is a number (herdr's default label is the tab's
+//! position), the name of a folder that one of its panes is in, or the label
+//! this program set last time (kept in a state file).
 //! Shell hooks such as Omarchy's name each tab after its folder, so a folder
 //! name counts as automatic. When the agent exits, the tab gets back the label
 //! it had before the program renamed it.
@@ -194,6 +195,13 @@ fn tabs_from_snapshot(snapshot: &Value) -> Result<Vec<Tab>, String> {
     Ok(tabs)
 }
 
+/// Whether a label is a number. herdr labels an unnamed tab with its position.
+/// A number that was set with `tab.rename` stays the same when tabs move, so
+/// every number counts as automatic, as in Omarchy's shell hook.
+fn is_number(label: &str) -> bool {
+    !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Decide the renames for one pass. The returned state maps each tab this
 /// program owns to the label it set, assuming every rename succeeds.
 /// A tab whose agent exited gets back its original label and leaves the state.
@@ -208,7 +216,7 @@ fn plan_renames(tabs: &[Tab], state: &State) -> (Vec<Rename>, State) {
         let position = tab.position.to_string();
         // The entry for this tab, if the current label is the one this program set.
         let ours = state.get(&tab.tab_id).filter(|o| o.label == tab.label);
-        let owned = tab.label == position || tab.folders.contains(&tab.label) || ours.is_some();
+        let owned = is_number(&tab.label) || tab.folders.contains(&tab.label) || ours.is_some();
         if !owned {
             new_state.remove(&tab.tab_id); // a person named it; never touch it again
             continue;
@@ -230,7 +238,7 @@ fn plan_renames(tabs: &[Tab], state: &State) -> (Vec<Rename>, State) {
         rename(&label);
         let original = match ours {
             Some(o) => o.original.clone(),
-            None => (tab.label != position).then(|| tab.label.clone()),
+            None => (!is_number(&tab.label)).then(|| tab.label.clone()),
         };
         new_state.insert(tab.tab_id.clone(), Owned { label, original });
     }
@@ -664,6 +672,7 @@ mod tests {
             ("title that gives no label changes nothing", tab("1", Some("claude"), Some("~/src/api")), state(&[]), None, None),
             ("title that gives no label keeps the entry", tab("Fix login", Some("claude"), Some("claude")), state(&[("w1:t1", "Fix login", Some("api"))]), None, owned("Fix login", Some("api"))),
             ("same label again is not a rename", tab("Fix login", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Fix login", None)]), None, owned("Fix login", None)),
+            ("a number that is no longer the position gets the title", tab("2", Some("claude"), Some("Fix login")), state(&[]), rename("2", "Fix login"), owned("Fix login", None)),
         ];
         for (name, t, s, want_rename, want_entry) in cases {
             let (renames, new_state) = plan_renames(&[t], &s);
