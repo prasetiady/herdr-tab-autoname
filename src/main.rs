@@ -9,7 +9,8 @@
 //! only while its label is its position, the name of a folder that one of its
 //! panes is in, or the label this program set last time (kept in a state file).
 //! Shell hooks such as Omarchy's name each tab after its folder, so a folder
-//! name counts as automatic.
+//! name counts as automatic. When the agent exits, the tab gets back the label
+//! it had before the program renamed it.
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -52,8 +53,18 @@ const TITLE_PREFIXES: &[&str] = &["OC |"];
 /// Titles that name the agent program rather than the work.
 const GENERIC_TITLES: &[&str] = &["claude", "claude code", "opencode", "codex", "gemini", "terminal"];
 
-/// Tab id to the label this program set on that tab.
-type State = BTreeMap<String, String>;
+/// A tab that this program renamed.
+#[derive(Clone, Debug, PartialEq)]
+struct Owned {
+    /// The label this program set last.
+    label: String,
+    /// The label to give back when the agent exits: a folder name that a shell
+    /// hook set, or None for herdr's default (the tab's position).
+    original: Option<String>,
+}
+
+/// Tab id to what this program knows about each tab it renamed.
+type State = BTreeMap<String, Owned>;
 
 #[derive(Debug, PartialEq)]
 struct Tab {
@@ -185,6 +196,7 @@ fn tabs_from_snapshot(snapshot: &Value) -> Result<Vec<Tab>, String> {
 
 /// Decide the renames for one pass. The returned state maps each tab this
 /// program owns to the label it set, assuming every rename succeeds.
+/// A tab whose agent exited gets back its original label and leaves the state.
 fn plan_renames(tabs: &[Tab], state: &State) -> (Vec<Rename>, State) {
     let mut new_state: State = state
         .iter()
@@ -193,19 +205,34 @@ fn plan_renames(tabs: &[Tab], state: &State) -> (Vec<Rename>, State) {
         .collect();
     let mut renames = Vec::new();
     for tab in tabs {
-        let owned = tab.label == tab.position.to_string()
-            || tab.folders.contains(&tab.label)
-            || Some(&tab.label) == state.get(&tab.tab_id);
+        let position = tab.position.to_string();
+        // The entry for this tab, if the current label is the one this program set.
+        let ours = state.get(&tab.tab_id).filter(|o| o.label == tab.label);
+        let owned = tab.label == position || tab.folders.contains(&tab.label) || ours.is_some();
         if !owned {
             new_state.remove(&tab.tab_id); // a person named it; never touch it again
             continue;
         }
-        let Some(agent) = &tab.agent else { continue };
+        let mut rename = |new: &str| {
+            if new != tab.label {
+                renames.push(Rename { tab_id: tab.tab_id.clone(), old: tab.label.clone(), new: new.to_string() });
+            }
+        };
+        let Some(agent) = &tab.agent else {
+            // The agent exited: give back the label the tab had before.
+            if let Some(o) = ours {
+                rename(o.original.as_deref().unwrap_or(&position));
+                new_state.remove(&tab.tab_id);
+            }
+            continue;
+        };
         let Some(label) = label_from_title(tab.title.as_deref().unwrap_or(""), agent) else { continue };
-        if label != tab.label {
-            renames.push(Rename { tab_id: tab.tab_id.clone(), old: tab.label.clone(), new: label.clone() });
-        }
-        new_state.insert(tab.tab_id.clone(), label);
+        rename(&label);
+        let original = match ours {
+            Some(o) => o.original.clone(),
+            None => (tab.label != position).then(|| tab.label.clone()),
+        };
+        new_state.insert(tab.tab_id.clone(), Owned { label, original });
     }
     (renames, new_state)
 }
@@ -257,10 +284,31 @@ fn state_path() -> PathBuf {
     PathBuf::from(home).join(".local/state/herdr-tab-autoname/state.json")
 }
 
+/// Read the state file text. Versions before 0.4.0 kept only the label, as a
+/// string; such a tab gets its position back when the agent exits.
+fn parse_state(text: &str) -> State {
+    let Ok(Value::Object(map)) = serde_json::from_str(text) else { return State::new() };
+    map.into_iter()
+        .filter_map(|(tab_id, entry)| {
+            let owned = match &entry {
+                Value::String(label) => Owned { label: label.clone(), original: None },
+                _ => Owned {
+                    label: str_field(&entry, "label")?.to_string(),
+                    original: str_field(&entry, "original").map(str::to_string),
+                },
+            };
+            Some((tab_id, owned))
+        })
+        .collect()
+}
+
+fn state_json(state: &State) -> Value {
+    let entries = state.iter().map(|(tab_id, o)| (tab_id.clone(), json!({"label": o.label, "original": o.original})));
+    Value::Object(entries.collect())
+}
+
 fn load_state() -> State {
-    let Ok(text) = fs::read_to_string(state_path()) else { return State::new() };
-    let Ok(Value::Object(map)) = serde_json::from_str(&text) else { return State::new() };
-    map.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect()
+    fs::read_to_string(state_path()).map(|text| parse_state(&text)).unwrap_or_default()
 }
 
 fn save_state(state: &State) -> std::io::Result<()> {
@@ -268,7 +316,7 @@ fn save_state(state: &State) -> std::io::Result<()> {
     let directory = path.parent().expect("state path has a parent");
     fs::create_dir_all(directory)?;
     let tmp = directory.join(format!(".state-{}.json", std::process::id()));
-    let text = serde_json::to_string_pretty(state).expect("a string map serializes") + "\n";
+    let text = serde_json::to_string_pretty(&state_json(state)).expect("a JSON value serializes") + "\n";
     // The file holds chat titles, so only the owner may read it.
     let _ = fs::remove_file(&tmp);
     let write = || -> std::io::Result<()> {
@@ -589,33 +637,50 @@ mod tests {
         }
     }
 
-    fn state(entries: &[(&str, &str)]) -> State {
-        entries.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    /// State entries as (tab id, label set, original label).
+    fn state(entries: &[(&str, &str, Option<&str>)]) -> State {
+        entries
+            .iter()
+            .map(|(k, label, original)| (k.to_string(), Owned { label: label.to_string(), original: original.map(str::to_string) }))
+            .collect()
     }
 
     #[test]
     fn plans_renames() {
         let rename = |old: &str, new: &str| Some(Rename { tab_id: "w1:t1".into(), old: old.into(), new: new.into() });
-        type Case<'a> = (&'a str, Tab, State, Option<Rename>, Option<&'a str>);
+        let owned = |label: &str, original: Option<&str>| Some(Owned { label: label.into(), original: original.map(Into::into) });
+        type Case<'a> = (&'a str, Tab, State, Option<Rename>, Option<Owned>);
         let cases: Vec<Case> = vec![
-            ("unnamed tab gets the title", tab("1", Some("claude"), Some("Fix login")), state(&[]), rename("1", "Fix login"), Some("Fix login")),
-            ("label the program set follows the title", tab("Old title", Some("claude"), Some("New title")), state(&[("w1:t1", "Old title")]), rename("Old title", "New title"), Some("New title")),
+            ("unnamed tab gets the title", tab("1", Some("claude"), Some("Fix login")), state(&[]), rename("1", "Fix login"), owned("Fix login", None)),
+            ("label the program set follows the title", tab("Old title", Some("claude"), Some("New title")), state(&[("w1:t1", "Old title", Some("api"))]), rename("Old title", "New title"), owned("New title", Some("api"))),
             ("tab a person named is not changed", tab("backend", Some("claude"), Some("Fix login")), state(&[]), None, None),
-            ("a person renamed it after the program: let go", tab("backend", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Old title")]), None, None),
-            ("tab named after its folder by a shell hook gets the title", tab("api", Some("claude"), Some("Fix login")), state(&[]), rename("api", "Fix login"), Some("Fix login")),
+            ("a person renamed it after the program: let go", tab("backend", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Old title", None)]), None, None),
+            ("tab named after its folder by a shell hook gets the title", tab("api", Some("claude"), Some("Fix login")), state(&[]), rename("api", "Fix login"), owned("Fix login", Some("api"))),
             ("folder-named tab with no agent keeps its name", tab("api", None, None), state(&[]), None, None),
             ("tab with no agent keeps its number", tab("1", None, None), state(&[]), None, None),
-            ("agent exited: the last title stays", tab("Old title", None, None), state(&[("w1:t1", "Old title")]), None, Some("Old title")),
+            ("agent exited: the folder name comes back", tab("Old title", None, None), state(&[("w1:t1", "Old title", Some("api"))]), rename("Old title", "api"), None),
+            ("agent exited: the position comes back", tab("Old title", None, None), state(&[("w1:t1", "Old title", None)]), rename("Old title", "1"), None),
+            ("agent exited from a tab a person renamed: no change", tab("backend", None, None), state(&[("w1:t1", "Old title", Some("api"))]), None, None),
             ("title that gives no label changes nothing", tab("1", Some("claude"), Some("~/src/api")), state(&[]), None, None),
-            ("same label again is not a rename", tab("Fix login", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Fix login")]), None, Some("Fix login")),
+            ("title that gives no label keeps the entry", tab("Fix login", Some("claude"), Some("claude")), state(&[("w1:t1", "Fix login", Some("api"))]), None, owned("Fix login", Some("api"))),
+            ("same label again is not a rename", tab("Fix login", Some("claude"), Some("Fix login")), state(&[("w1:t1", "Fix login", None)]), None, owned("Fix login", None)),
         ];
         for (name, t, s, want_rename, want_entry) in cases {
             let (renames, new_state) = plan_renames(&[t], &s);
             assert_eq!(renames.into_iter().next(), want_rename, "{name}");
-            assert_eq!(new_state.get("w1:t1").map(String::as_str), want_entry, "{name}");
+            assert_eq!(new_state.get("w1:t1").cloned(), want_entry, "{name}");
         }
-        let (_, new_state) = plan_renames(&[], &state(&[("w9:t9", "Gone")]));
+        let (_, new_state) = plan_renames(&[], &state(&[("w9:t9", "Gone", None)]));
         assert!(new_state.is_empty(), "state entries for closed tabs are removed");
+    }
+
+    #[test]
+    fn reads_and_writes_state() {
+        let s = state(&[("w1:t1", "Fix login", Some("api")), ("w1:t2", "Fix logout", None)]);
+        assert_eq!(parse_state(&state_json(&s).to_string()), s, "the state survives a round trip");
+        let legacy = parse_state(r#"{"w1:t1": "Fix login", "w1:t2": 7}"#);
+        assert_eq!(legacy, state(&[("w1:t1", "Fix login", None)]), "an old string entry has no original label");
+        assert!(parse_state("not json").is_empty(), "a bad file gives an empty state");
     }
 
     #[test]
