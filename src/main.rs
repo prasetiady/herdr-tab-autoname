@@ -440,11 +440,13 @@ fn subscribe() -> Result<BufReader<UnixStream>, SubscribeError> {
 
 /// Read one line. Returns Ok(true) for a full line, Ok(false) on a timeout
 /// (a partial line stays in `line`), and Err when the connection ends.
-fn read_event(events: &mut BufReader<UnixStream>, line: &mut String, timeout: Option<Duration>) -> io::Result<bool> {
+/// `line` holds bytes, not a String: a timeout can fall inside a character, and
+/// `read_line` drops the bytes it read when they are not valid UTF-8.
+fn read_event(events: &mut BufReader<UnixStream>, line: &mut Vec<u8>, timeout: Option<Duration>) -> io::Result<bool> {
     events.get_ref().set_read_timeout(timeout)?;
-    match events.read_line(line) {
+    match events.read_until(b'\n', line) {
         Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the herdr server closed the connection")),
-        Ok(_) if line.ends_with('\n') => Ok(true),
+        Ok(_) if line.ends_with(b"\n") => Ok(true),
         Ok(_) => Ok(false),
         Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => Ok(false),
         Err(e) => Err(e),
@@ -472,7 +474,7 @@ fn pass_and_log(log: &dyn Fn(&str), pass_failing: &mut bool, hint: Option<&str>)
 fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str), hint: Option<&str>) -> io::Error {
     let mut titles = HashMap::new();
     let mut pass_failing = false;
-    let mut line = String::new();
+    let mut line = Vec::new();
     pass_and_log(log, &mut pass_failing, hint);
     loop {
         // Sleep until herdr sends an event. No timeout, so no wakeups while nothing changes.
@@ -481,7 +483,7 @@ fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str), hint: Option<&st
             Ok(false) => continue,
             Err(e) => return e,
         }
-        let relevant = is_relevant(&line, &mut titles);
+        let relevant = std::str::from_utf8(&line).is_ok_and(|l| is_relevant(l, &mut titles));
         line.clear();
         if !relevant {
             continue;
@@ -490,7 +492,9 @@ fn watch(mut events: BufReader<UnixStream>, log: &dyn Fn(&str), hint: Option<&st
         loop {
             match read_event(&mut events, &mut line, Some(SETTLE)) {
                 Ok(true) => {
-                    is_relevant(&line, &mut titles);
+                    if let Ok(l) = std::str::from_utf8(&line) {
+                        is_relevant(l, &mut titles);
+                    }
                     line.clear();
                 }
                 Ok(false) => break,
@@ -742,6 +746,20 @@ mod tests {
         assert!(!is_relevant(&json!({"event": "pane_focused", "data": {}}).to_string(), &mut titles), "focus does not count");
         assert!(!is_relevant("not json", &mut titles), "a bad line does not count");
         assert!(!is_relevant(&json!({"id": "x", "result": {}}).to_string(), &mut titles), "a reply is not an event");
+    }
+
+    #[test]
+    fn reads_an_event_split_inside_a_character() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let mut events = BufReader::new(client);
+        let event = "{\"title\":\"caf\u{e9}\"}\n".as_bytes();
+        let cut = event.len() - 4; // between the two bytes of é
+        let mut line = Vec::new();
+        server.write_all(&event[..cut]).unwrap();
+        assert!(!read_event(&mut events, &mut line, Some(SETTLE)).unwrap(), "a partial line is not a full event");
+        server.write_all(&event[cut..]).unwrap();
+        assert!(read_event(&mut events, &mut line, Some(SETTLE)).unwrap(), "the rest of the line completes the event");
+        assert_eq!(line, event, "no byte is lost");
     }
 
     #[test]
