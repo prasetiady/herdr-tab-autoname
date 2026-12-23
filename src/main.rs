@@ -330,7 +330,11 @@ fn save_state(state: &State) -> std::io::Result<()> {
     let write = || -> std::io::Result<()> {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         file.write_all(text.as_bytes())?;
-        fs::rename(&tmp, &path)
+        // herdr syncs its own session file. If a power cut drops only this one,
+        // the tab keeps the agent's name and looks like a person named it.
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        fs::File::open(directory)?.sync_all()
     };
     write().inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
